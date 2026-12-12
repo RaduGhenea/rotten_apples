@@ -19,3 +19,6 @@ google-genai>=1.0
 
 # Export (Dev 4)
 opentimelineio>=0.17
+
+# Dev / tests
+pytest>=8.0

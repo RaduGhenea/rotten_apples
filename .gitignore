@@ -26,3 +26,6 @@ frontend/dist/
 
 # Claude Code local settings
 .claude/settings.local.json
+
+#test data
+samples/*
