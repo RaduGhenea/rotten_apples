@@ -1,30 +1,58 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { reedit } from "../api/client";
-import type { JobResult, Timeline } from "../api/types";
+import type { JobResult } from "../api/types";
 
-// TODO(Dev 5): loading state, clip list with timestamps/tags.
 export default function PromptEditor({
   jobId,
-  timeline,
   onResult,
 }: {
   jobId: string;
-  timeline: Timeline;
-  onResult: (r: JobResult) => void;
+  onResult: (result: JobResult) => void;
 }) {
   const [prompt, setPrompt] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const instruction = prompt.trim();
+    if (!instruction || submitting) return;
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      onResult(await reedit(jobId, instruction));
+      setPrompt("");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "The edit could not be updated.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
-    <div className="space-y-2 rounded-lg border border-neutral-800 p-4">
-      <h2 className="font-semibold">Re-edit ({timeline.clips.length} clips)</h2>
-      <input
-        className="block w-full bg-neutral-900 p-2"
-        placeholder="Make cuts faster, swap opening for artist entry…"
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-      />
-      <button className="rounded bg-fuchsia-600 px-4 py-2" onClick={async () => onResult(await reedit(jobId, prompt))}>
-        Apply
-      </button>
-    </div>
+    <form className="refine-section" onSubmit={submit}>
+      <label className="section-title-row" htmlFor="reedit-prompt">
+        <span className="subsection-title">REFINE</span>
+      </label>
+      <div className="refine-controls">
+        <textarea
+          className="refine-input"
+          id="reedit-prompt"
+          name="prompt"
+          autoComplete="off"
+          placeholder="Describe the changes you want in this cut."
+          rows={2}
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value)}
+          disabled={submitting}
+        />
+        <button className="apply-button" type="submit" disabled={!prompt.trim() || submitting}>
+          <span aria-hidden="true">✓</span> {submitting ? "Applying…" : "Apply"}
+        </button>
+      </div>
+      {error && <p className="inline-notice inline-notice--error" role="alert">{error}</p>}
+      {submitting && <p className="refine-status" role="status">Applying changes and rendering…</p>}
+    </form>
   );
 }
