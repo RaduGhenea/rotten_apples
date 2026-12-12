@@ -95,9 +95,9 @@ def detect_scenes(video_path: str, duration: float, fps: float = 15.0) -> list[t
         manager.detect_scenes(video, frame_skip=frame_skip, show_progress=False)
         scenes = manager.get_scene_list(start_in_scene=True)
         result = [
-            (round(s.get_seconds(), 3), round(e.get_seconds(), 3))
+            (round(s.seconds, 3), round(e.seconds, 3))
             for s, e in scenes
-            if (e.get_seconds() - s.get_seconds()) >= MIN_SHOT_SEC
+            if (e.seconds - s.seconds) >= MIN_SHOT_SEC
         ]
         if result:
             return result
