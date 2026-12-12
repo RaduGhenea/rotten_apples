@@ -4,7 +4,10 @@ import type { ExportFormat, JobResult, JobStatus, TemplateName } from "./types";
 const BASE = "";
 
 async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(detail ? `${res.status} ${detail}` : `Request failed (${res.status}).`);
+  }
   return res.json() as Promise<T>;
 }
 
