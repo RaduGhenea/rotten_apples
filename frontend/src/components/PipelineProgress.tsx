@@ -24,20 +24,11 @@ export default function PipelineProgress({
   onRetryResult: () => void;
   onStartOver: () => void;
 }) {
-  const failed = status?.stage === "failed" || status?.stage === "error";
+  const stageIndex = status ? stages.findIndex((stage) => stage.id === status.stage) : -1;
+  const failed = status?.stage === "error";
   const completed = status?.stage === "done";
-  const failedStageId = status?.error_stage ?? null;
-  const stageIndex = status
-    ? stages.findIndex((stage) => stage.id === (failed && failedStageId ? failedStageId : status.stage))
-    : -1;
-  const progress = failed
-    ? Math.max(0, Math.min(100, status?.progress ?? 0))
-    : completed
-      ? 100
-      : Math.max(0, Math.min(100, status?.progress ?? 0));
+  const progress = failed ? 0 : completed ? 100 : Math.max(0, Math.min(100, status?.progress ?? 0));
   const stateLabel = failed ? "Failed" : completed ? "Complete" : status ? `${progress}%` : "Ready";
-  const errorDetail = status?.error_message || status?.error || "The pipeline encountered an unexpected error.";
-  const warnings = status?.warnings ?? [];
 
   return (
     <section className="status-block" aria-labelledby="status-title">
@@ -47,19 +38,18 @@ export default function PipelineProgress({
       </div>
       <ol className="pipeline-stages">
         {stages.map((stage, index) => {
-          const isFailedStage = failed && stage.id === failedStageId;
-          const isComplete = completed || (stageIndex >= 0 && index < stageIndex);
+          const isComplete = completed || (!failed && index < stageIndex);
           const isCurrent = !failed && !completed && index === stageIndex;
           const percent = isComplete ? 100 : isCurrent ? progress : 0;
           return (
             <li
-              className={`pipeline-stage${isComplete ? " is-complete" : ""}${isCurrent ? " is-current" : ""}${isFailedStage ? " is-failed" : ""}`}
+              className={`pipeline-stage${isComplete ? " is-complete" : ""}${isCurrent ? " is-current" : ""}`}
               key={stage.id}
-              aria-current={isCurrent || isFailedStage ? "step" : undefined}
+              aria-current={isCurrent ? "step" : undefined}
             >
               <span className="stage-node" aria-hidden="true" />
               <strong>{stage.label}</strong>
-              <small>{isFailedStage ? "ERR" : isComplete || isCurrent ? `${percent}%` : "—"}</small>
+              <small>{isComplete || isCurrent ? `${percent}%` : "—"}</small>
             </li>
           );
         })}
@@ -76,32 +66,18 @@ export default function PipelineProgress({
       </div>
       <p className="status-caption">
         {failed
-          ? `Stopped during ${failedStageId ?? "processing"} stage.`
+          ? status?.error ?? "The render stopped."
           : resultError
             ? "Render complete. The result could not be loaded."
             : loadingResult
-              ? "Loading 5 rendered variants…"
+              ? "Loading rendered output…"
               : connectionError
                 ? "Reconnecting to the render pipeline…"
                 : status
-                  ? `${progress}% — ${status.stage === "done" ? "5 variants ready" : `Working on ${status.stage}`}`
-                  : "Upload footage to generate 5 vertical variants."}
+                  ? `${progress}% — ${status.stage === "done" ? "Render complete" : `Working on ${status.stage}`}`
+                  : "Upload footage to begin processing."}
       </p>
-      {failed && (
-        <div className="inline-notice inline-notice--error" role="alert">
-          <p>
-            <strong>Error in {failedStageId ? failedStageId.toUpperCase() : "PIPELINE"}:</strong> {errorDetail}
-          </p>
-        </div>
-      )}
-      {warnings.length > 0 && !failed && (
-        <div className="inline-notice" role="status">
-          {warnings.map((warn, idx) => (
-            <p key={idx}>{warn}</p>
-          ))}
-        </div>
-      )}
-      {connectionError && !failed && <p className="inline-notice" role="status">{connectionError}</p>}
+      {connectionError && <p className="inline-notice" role="status">{connectionError}</p>}
       {resultError && (
         <div className="inline-notice inline-notice--error" role="alert">
           <p>{resultError}</p>

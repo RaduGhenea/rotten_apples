@@ -4,7 +4,7 @@ const exportOptions = [
   {
     format: "mp4" as const,
     title: "Ready to post",
-    detail: "Vertical 9:16 video",
+    detail: "Vertical video",
   },
   {
     format: "fcpxml" as const,
@@ -18,15 +18,7 @@ const exportOptions = [
   },
 ];
 
-export default function ExportModal({
-  jobId,
-  variantId,
-  ready,
-}: {
-  jobId: string;
-  variantId?: string | null;
-  ready: boolean;
-}) {
+export default function ExportModal({ jobId, ready }: { jobId: string; ready: boolean }) {
   if (!ready) {
     return (
       <button className="header-button" type="button" disabled>
@@ -46,7 +38,7 @@ export default function ExportModal({
         {exportOptions.map((option) => (
           <a
             className="export-menu-option"
-            href={exportUrl(jobId, option.format, variantId)}
+            href={exportUrl(jobId, option.format)}
             download
             key={option.format}
           >

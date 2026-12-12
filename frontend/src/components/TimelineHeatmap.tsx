@@ -6,8 +6,9 @@ function formatTime(seconds: number) {
 }
 
 function heatColor(score: number) {
-  const hue = 205 - Math.max(0, Math.min(1, score)) * 185;
-  return `hsl(${hue} 62% 44%)`;
+  const clampedScore = Math.max(0, Math.min(1, score));
+  const lightness = 59 + clampedScore * 17;
+  return `hsl(218 92% ${lightness}%)`;
 }
 
 export default function TimelineHeatmap({
