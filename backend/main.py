@@ -6,6 +6,7 @@ Run from backend/:  uvicorn main:app --reload --port 8000
 import json
 import logging
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 import config
 from schemas import (
+    AudioAnalysis,
     ExportFormat,
     JobCreated,
     JobResult,
@@ -60,6 +62,20 @@ def _write(path: Path, model) -> None:
     path.write_text(model.model_dump_json(indent=2))
 
 
+def _read_status(d: Path) -> JobStatus:
+    return JobStatus.model_validate_json((d / "status.json").read_text())
+
+
+# One re-edit at a time per job (mutate + render rewrite the same files).
+_reedit_locks: dict[str, threading.Lock] = {}
+_reedit_locks_guard = threading.Lock()
+
+
+def _reedit_lock(job_id: str) -> threading.Lock:
+    with _reedit_locks_guard:
+        return _reedit_locks.setdefault(job_id, threading.Lock())
+
+
 def _video_url(job_id: str) -> str:
     return f"/static/{job_id}/output.mp4"
 
@@ -86,8 +102,14 @@ def run_pipeline(job_id: str) -> None:
         _write(d / "shots.json", shots)
 
         _set_status(job_id, "director", 65)
+        audio_path = params.get("audio_path")
         timeline = director.generate_timeline(
-            audio, shots, params["template"], params.get("artist_prompt", ""), job_id=job_id
+            audio,
+            shots,
+            params["template"],
+            params.get("artist_prompt", ""),
+            job_id=job_id,
+            audio_source=Path(audio_path).name if audio_path else "source.mp4",
         )
         _write(d / "timeline.json", timeline)
 
@@ -135,13 +157,13 @@ async def create_job(
 
 @app.get("/api/jobs/{job_id}/status", response_model=JobStatus)
 def get_status(job_id: str) -> JobStatus:
-    return JobStatus.model_validate_json((_job_dir(job_id) / "status.json").read_text())
+    return _read_status(_job_dir(job_id))
 
 
 @app.get("/api/jobs/{job_id}/result", response_model=JobResult)
 def get_result(job_id: str) -> JobResult:
     d = _job_dir(job_id)
-    if not (d / "timeline.json").exists():
+    if _read_status(d).stage != "done":
         raise HTTPException(409, "Job not finished yet")
     return JobResult(
         timeline=Timeline.model_validate_json((d / "timeline.json").read_text()),
@@ -153,13 +175,27 @@ def get_result(job_id: str) -> JobResult:
 @app.post("/api/jobs/{job_id}/reedit", response_model=JobResult)
 def reedit(job_id: str, body: ReeditRequest) -> JobResult:
     d = _job_dir(job_id)
-    timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
-    shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
+    if _read_status(d).stage != "done":
+        raise HTTPException(409, "Job not finished yet")
+    lock = _reedit_lock(job_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, "A re-edit is already running for this job")
+    try:
+        timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
+        shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
+        audio = AudioAnalysis.model_validate_json((d / "audio_analysis.json").read_text())
 
-    new_timeline = director.mutate_timeline(timeline, shots, body.prompt)
-    _write(d / "timeline.json", new_timeline)
-    renderer.render_timeline(new_timeline, str(d))
-    return JobResult(timeline=new_timeline, shots=shots, video_url=_video_url(job_id))
+        new_timeline = director.mutate_timeline(timeline, shots, body.prompt, audio=audio)
+        # Render first: if it fails, the previous timeline.json stays consistent with output.mp4.
+        try:
+            renderer.render_timeline(new_timeline, str(d))
+        except Exception as exc:
+            log.exception("Re-render failed for job %s", job_id)
+            raise HTTPException(500, f"Render failed: {exc}") from exc
+        _write(d / "timeline.json", new_timeline)
+        return JobResult(timeline=new_timeline, shots=shots, video_url=_video_url(job_id))
+    finally:
+        lock.release()
 
 
 @app.get("/api/jobs/{job_id}/export/{fmt}")
