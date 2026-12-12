@@ -25,6 +25,8 @@ npm run dev
 
 Vite proxies `/api` and `/static` to the backend, so the frontend needs no extra config.
 
+Backend tests: `cd backend && pytest` (no Gemini key needed; tests use the fallbacks).
+
 ## How the code is split
 
 Every service starts as a **stub with the final signature** that returns mock data from
@@ -68,7 +70,7 @@ Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by d
 
 **Open-source libraries**
 - Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect,
-  OpenCV, librosa, soundfile, NumPy, Pillow, faster-whisper, OpenTimelineIO
+  OpenCV, librosa, soundfile, NumPy, Pillow, faster-whisper, OpenTimelineIO, pytest
 - Media: FFmpeg
 - Frontend: React, Vite, TypeScript, Tailwind CSS
 

@@ -51,6 +51,8 @@ class EnergyWindow(BaseModel):
 
 
 class Word(BaseModel):
+    """start/end in source time: absolute seconds in the song, even if Whisper ran on a slice."""
+
     word: str
     start: float
     end: float
@@ -93,15 +95,28 @@ class ShotsResult(BaseModel):
 
 
 # --- timeline.json (Dev 3 -> Dev 4, Dev 5) ------------------------------------
+#
+# TIME BASES (important for sync):
+#   - Source time (absolute seconds in a media file): TimelineAudio.start/end,
+#     Clip.in_sec/out_sec, and AudioAnalysis.beats/words/best_window.
+#   - Timeline time (seconds in the rendered output, 0 = TimelineAudio.start):
+#     Clip.timeline_start/timeline_end, OverlayHook.start/end, LyricLine.start/end.
+#
+# Rendering (Dev 4): seek the audio input to TimelineAudio.start, and burn the hook and
+# lyrics on the final concatenated stream (output timestamps starting at 0), not per clip.
 
 
 class TimelineAudio(BaseModel):
-    source_file: str
+    """Audio slice in source time. Its start is timeline time 0."""
+
+    source_file: str  # file in the job dir: "source.mp4" or "master_audio.<ext>"
     start: float
     end: float
 
 
 class OverlayHook(BaseModel):
+    """Caption overlay. start/end in timeline time."""
+
     text: str
     start: float
     end: float
@@ -109,12 +124,17 @@ class OverlayHook(BaseModel):
 
 
 class LyricLine(BaseModel):
+    """One lyric line. start/end in timeline time (already shifted by TimelineAudio.start)."""
+
     text: str
     start: float
     end: float
 
 
 class Clip(BaseModel):
+    """One cut. in_sec/out_sec in source time; timeline_start/end in timeline time.
+    out_sec - in_sec == timeline_end - timeline_start."""
+
     clip_id: str
     shot_id: str
     source_file: str
