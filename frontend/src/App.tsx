@@ -270,26 +270,18 @@ export default function App() {
         </aside>
 
         <div className="right-col">
-          <section className="panel preview-panel" aria-label="Rendered video previews">
+          <section className="panel preview-panel" aria-label="Video preview">
             <header className="preview-heading">
               <h2>Preview</h2>
-              {jobs.length > 0 && <span className="tiny-pill">{readyCount} of {jobs.length} ready</span>}
             </header>
-            <div className="preview-showcase">
-              <VideoPreview
-                videoUrl={activeResult?.video_url ?? null}
-                version={activeResultVersion}
-                timeline={activeResult?.timeline ?? null}
-                activeClip={activeClip}
-                outputName={outputName}
-                clipLabel={activeResult?.timeline.label || `Clip ${Math.max(1, jobs.findIndex((entry) => entry.jobId === activeJobId) + 1)} · ${styleName(activeStyle)}`}
-              />
-              <GeneratedVideoGallery
-                jobs={jobs}
-                activeJobId={activeJobId}
-                onSelect={setActiveJobId}
-              />
-            </div>
+            <VideoPreview
+              videoUrl={activeResult?.video_url ?? null}
+              version={activeResultVersion}
+              timeline={activeResult?.timeline ?? null}
+              activeClip={activeClip}
+              outputName={outputName}
+              clipLabel={activeResult?.timeline.label || `Clip ${Math.max(1, jobs.findIndex((entry) => entry.jobId === activeJobId) + 1)} · ${styleName(activeStyle)}`}
+            />
           </section>
 
           <section className="panel edit-controls-panel" aria-label="Refine and clips">
@@ -319,6 +311,13 @@ export default function App() {
             onSelectClip={selectClip}
           />
         </div>
+        <aside className="generated-col" aria-label="Generated videos">
+          <GeneratedVideoGallery
+            jobs={jobs}
+            activeJobId={activeJobId}
+            onSelect={setActiveJobId}
+          />
+        </aside>
       </main>
     </div>
   );
