@@ -1,11 +1,12 @@
 import type { JobStatus } from "../api/types";
 
 const stages = [
-  { id: "ingest", label: "Prepare footage" },
-  { id: "audio", label: "Read the music" },
-  { id: "vision", label: "Find the moments" },
-  { id: "director", label: "Compose the cut" },
-  { id: "render", label: "Render the edit" },
+  { id: "ingest", label: "Ingest" },
+  { id: "audio", label: "Audio" },
+  { id: "vision", label: "Vision" },
+  { id: "director", label: "Director" },
+  { id: "render", label: "Render" },
+  { id: "done", label: "Done" },
 ] as const;
 
 export default function PipelineProgress({
@@ -23,97 +24,73 @@ export default function PipelineProgress({
   onRetryResult: () => void;
   onStartOver: () => void;
 }) {
-  const stageIndex = status?.stage === "done"
-    ? stages.length
-    : stages.findIndex((stage) => stage.id === status?.stage);
+  const stageIndex = status ? stages.findIndex((stage) => stage.id === status.stage) : -1;
   const failed = status?.stage === "error";
   const completed = status?.stage === "done";
-  const progress = failed ? 0 : Math.max(0, Math.min(100, status?.progress ?? 0));
+  const progress = failed ? 0 : completed ? 100 : Math.max(0, Math.min(100, status?.progress ?? 0));
+  const stateLabel = failed ? "Failed" : completed ? "Complete" : status ? `${progress}%` : "Ready";
 
   return (
-    <section className="panel progress-panel" aria-labelledby="progress-title">
-      <div className="panel-heading">
-        <div>
-          <p className="eyebrow">The edit is in motion</p>
-          <h2 id="progress-title">Building your cut</h2>
-        </div>
-        <span className={`status-pill ${failed ? "status-pill--error" : completed ? "status-pill--complete" : ""}`}>
-          <span className="status-dot" aria-hidden="true" />
-          {failed ? "Needs attention" : completed ? "Rendered" : "Working"}
-        </span>
+    <section className="status-block" aria-labelledby="status-title">
+      <div className="section-title-row">
+        <h3 id="status-title">STATUS</h3>
+        <span className={failed ? "status-value is-error" : "status-value"}>{stateLabel}</span>
       </div>
-
-      <p className="progress-intro">
-        {failed
-          ? "The pipeline stopped before the edit was ready."
-          : completed
-            ? loadingResult
-              ? "The render is ready. Loading your edit…"
-              : "Your edit is ready to review."
-            : "We’re finding the strongest moments and shaping them to the beat."}
-      </p>
-
-      <div
-        className="progress-track"
-        role="progressbar"
-        aria-label="Edit pipeline progress"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={progress}
-        aria-valuetext={failed ? "Pipeline stopped" : `${progress}%`}
-      >
-        <span className="progress-fill" style={{ width: `${progress}%` }} />
-      </div>
-      <div className="progress-readout">
-        <span>{status?.stage === "done" ? "All stages complete" : status?.stage === "error" ? "Pipeline stopped" : "Pipeline progress"}</span>
-        <strong>{failed ? "—" : `${progress}%`}</strong>
-      </div>
-
-      <ol className="pipeline-steps">
+      <ol className="pipeline-stages">
         {stages.map((stage, index) => {
-          const isComplete = completed || (!failed && stageIndex > index);
-          const isCurrent = !failed && !completed && stageIndex === index;
+          const isComplete = completed || (!failed && index < stageIndex);
+          const isCurrent = !failed && !completed && index === stageIndex;
+          const percent = isComplete ? 100 : isCurrent ? progress : 0;
           return (
             <li
-              className={`pipeline-step${isComplete ? " is-complete" : ""}${isCurrent ? " is-current" : ""}`}
+              className={`pipeline-stage${isComplete ? " is-complete" : ""}${isCurrent ? " is-current" : ""}`}
               key={stage.id}
+              aria-current={isCurrent ? "step" : undefined}
             >
-              <span className="pipeline-step-mark" aria-hidden="true">
-                {isComplete ? "✓" : String(index + 1).padStart(2, "0")}
-              </span>
-              <span>{stage.label}</span>
+              <span className="stage-node" aria-hidden="true" />
+              <strong>{stage.label}</strong>
+              <small>{isComplete || isCurrent ? `${percent}%` : "—"}</small>
             </li>
           );
         })}
       </ol>
-
-      {connectionError && (
-        <p className="inline-notice" role="status">
-          {connectionError}
-        </p>
-      )}
-      {failed && status.error && (
-        <p className="inline-notice inline-notice--error" role="alert">
-          {status.error}
-        </p>
-      )}
+      <div
+        className="status-progress"
+        role="progressbar"
+        aria-label="Pipeline progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={progress}
+      >
+        <span style={{ width: `${progress}%` }} />
+      </div>
+      <p className="status-caption">
+        {failed
+          ? status?.error ?? "The render stopped."
+          : resultError
+            ? "Render complete. The result could not be loaded."
+            : loadingResult
+              ? "Loading rendered output…"
+              : connectionError
+                ? "Reconnecting to the render pipeline…"
+                : status
+                  ? `${progress}% — ${status.stage === "done" ? "Render complete" : `Working on ${status.stage}`}`
+                  : "Upload footage to begin processing."}
+      </p>
+      {connectionError && <p className="inline-notice" role="status">{connectionError}</p>}
       {resultError && (
         <div className="inline-notice inline-notice--error" role="alert">
           <p>{resultError}</p>
           <button className="text-button" type="button" onClick={onRetryResult} disabled={loadingResult}>
-            {loadingResult ? "Loading…" : "Try loading the result again"}
+            {loadingResult ? "Loading…" : "Retry loading"}
           </button>
         </div>
       )}
-
-      <div className="progress-footer">
-        <span className="mono-label">Keep this tab open while the edit renders.</span>
-        {(failed || resultError) && (
-          <button className="quiet-button" type="button" onClick={onStartOver}>
-            Start a new edit
-          </button>
-        )}
-      </div>
+      {failed && (
+        <button className="text-button status-restart" type="button" onClick={onStartOver}>
+          Reset session
+        </button>
+      )}
     </section>
   );
 }

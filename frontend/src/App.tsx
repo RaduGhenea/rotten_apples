@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { getResult, getStatus } from "./api/client";
-import type { JobResult } from "./api/types";
-import type { JobStatus } from "./api/types";
-import UploadPanel from "./components/UploadPanel";
-import TimelineHeatmap from "./components/TimelineHeatmap";
-import VideoPreview from "./components/VideoPreview";
-import PromptEditor from "./components/PromptEditor";
+import type { JobResult, JobStatus } from "./api/types";
+import ClipList from "./components/ClipList";
+import DetailsPanel from "./components/DetailsPanel";
 import ExportModal from "./components/ExportModal";
 import PipelineProgress from "./components/PipelineProgress";
+import PromptEditor from "./components/PromptEditor";
+import TimelineHeatmap from "./components/TimelineHeatmap";
+import UploadPanel from "./components/UploadPanel";
+import VideoPreview from "./components/VideoPreview";
 
 export default function App() {
   const [jobId, setJobId] = useState<string | null>(null);
@@ -19,6 +20,7 @@ export default function App() {
   const [version, setVersion] = useState(0);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
+  const [masterAudioApplied, setMasterAudioApplied] = useState(false);
 
   const applyResult = useCallback((nextResult: JobResult) => {
     setResult(nextResult);
@@ -84,9 +86,10 @@ export default function App() {
     setLoadingResult(false);
     setActiveClipId(null);
     setSelectedShotId(null);
+    setMasterAudioApplied(false);
   }
 
-  function handleJobCreated(id: string) {
+  function handleJobCreated(id: string, hasMasterAudio: boolean) {
     setJobId(id);
     setStatus(null);
     setResult(null);
@@ -94,6 +97,7 @@ export default function App() {
     setResultError(null);
     setActiveClipId(null);
     setSelectedShotId(null);
+    setMasterAudioApplied(hasMasterAudio);
   }
 
   async function retryResult() {
@@ -122,209 +126,95 @@ export default function App() {
   }
 
   const activeClip = result?.timeline.clips.find((clip) => clip.clip_id === activeClipId) ?? null;
+  const pipelineProgress = status?.stage === "done" ? 100 : status?.progress ?? 0;
+  const pipelineLabel = status?.stage === "error"
+    ? "Failed"
+    : status?.stage === "done"
+      ? "Complete"
+      : status
+        ? `${pipelineProgress}% Complete`
+        : "Waiting for footage";
+  const outputName = result?.video_url.split("/").pop()?.split("?")[0] ?? "output.mp4";
 
   return (
-    <div className="studio-page">
-      <div className="studio-frame">
-        <aside className="studio-sidebar">
-          <a className="brand-lockup" href="#top" aria-label="Hackstage Clipper home">
-            <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
-            <span>
-              <strong>HACKSTAGE</strong>
-              <small>CLIPPER STUDIO</small>
-            </span>
-          </a>
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="wordmark" href="#top" id="top">AfterGlow</a>
+        <div className="header-actions">
+          <label className="header-button" htmlFor="video-upload">
+            <span aria-hidden="true">↑</span> Upload
+            <span className="button-caret" aria-hidden="true">⌄</span>
+          </label>
+          <ExportModal jobId={jobId ?? ""} ready={Boolean(result)} />
+        </div>
+        <div className="header-spacer" />
+        <div className="runtime-readout" aria-label="Session status">
+          <span>GPU: N/A <i /> Audio: {masterAudioApplied ? "Master" : "Source"}</span>
+          <span>Pipeline: {pipelineLabel}</span>
+        </div>
+        <div className="studio-identity">
+          <strong>Studio</strong>
+          <span>Hackstage Clipper</span>
+        </div>
+      </header>
 
-          <div className="sidebar-caption">WORKSPACE</div>
-          <nav className="sidebar-nav" aria-label="Workspace sections">
-            <a className={!result ? "is-active" : ""} href="#create">
-              <span className="nav-index">01</span> Create
-            </a>
-            <a
-              className={result ? "is-active" : ""}
-              href="#timeline"
-              aria-disabled={!result}
-              onClick={(event) => {
-                if (!result) event.preventDefault();
-              }}
-            >
-              <span className="nav-index">02</span> Sequence
-            </a>
-            <a
-              href="#exports"
-              aria-disabled={!result}
-              onClick={(event) => {
-                if (!result) event.preventDefault();
-              }}
-            >
-              <span className="nav-index">03</span> Export
-            </a>
-          </nav>
+      <main className="studio-dashboard">
+        <div className="dashboard-grid">
+          <section className="panel presets-panel" aria-labelledby="presets-title">
+            <header className="panel-titlebar">
+              <h2 id="presets-title">PRESETS</h2>
+            </header>
+            <UploadPanel
+              onCreated={handleJobCreated}
+              busy={Boolean(jobId && !result && status?.stage !== "error")}
+            />
+            <PipelineProgress
+              status={status}
+              connectionError={connectionError}
+              resultError={resultError}
+              loadingResult={loadingResult}
+              onRetryResult={retryResult}
+              onStartOver={startNewEdit}
+            />
+          </section>
 
-          <div className="sidebar-spacer" />
-          <div className="sidebar-note">
-            <span className="sidebar-note-mark" aria-hidden="true">9:16</span>
-            <div>
-              <strong>Made for the feed</strong>
-              <span>Vertical cuts, ready to post.</span>
-            </div>
-          </div>
-          <div className="sidebar-footer">
-            <span className="status-dot" aria-hidden="true" />
-            LOCAL EDIT WORKSPACE
-          </div>
-        </aside>
-
-        <main className="studio-main" id="top">
-          <header className="topbar">
-            <div className="mobile-brand">
-              <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
-              <strong>HACKSTAGE</strong>
-            </div>
-            <span className="topbar-label">AUTOMATED ARTIST EDITS</span>
-            {result ? (
-              <button className="quiet-button" type="button" onClick={startNewEdit}>
-                + New edit
-              </button>
-            ) : (
-              <span className="status-pill">
-                <span className="status-dot" aria-hidden="true" />
-                {jobId ? "Session active" : "Studio ready"}
-              </span>
-            )}
-          </header>
-
-          <section className="page-intro" aria-labelledby="page-title">
-            <div>
-              <p className="eyebrow">THE CROWD. THE LIGHTS. THE DROP.</p>
-              <h1 id="page-title">Make the moment <em>move.</em></h1>
-              <p className="page-subtitle">
-                Shape live footage into a vertical cut that feels like being there.
-              </p>
-            </div>
-            {jobId && (
-              <div className="session-reference">
-                <span className="mono-label">CURRENT SESSION</span>
-                <strong>{jobId}</strong>
-              </div>
+          <section className="panel preview-workspace" aria-label="Edit preview and clips">
+            <VideoPreview
+              videoUrl={result?.video_url ?? null}
+              version={version}
+              timeline={result?.timeline ?? null}
+              activeClip={activeClip}
+              outputName={outputName}
+            />
+            {result && (
+              <>
+                <PromptEditor jobId={jobId ?? ""} onResult={applyResult} />
+                <ClipList
+                  clips={result.timeline.clips}
+                  shots={result.shots.shots}
+                  activeClipId={activeClipId}
+                  onSelect={selectClip}
+                />
+              </>
             )}
           </section>
 
-          <nav className="section-tabs" aria-label="Edit workflow">
-            <a className={!result ? "is-active" : ""} href="#create">Create</a>
-            <a
-              className={result ? "is-active" : ""}
-              href="#timeline"
-              aria-disabled={!result}
-              onClick={(event) => {
-                if (!result) event.preventDefault();
-              }}
-            >
-              Sequence
-            </a>
-            <a
-              href="#exports"
-              aria-disabled={!result}
-              onClick={(event) => {
-                if (!result) event.preventDefault();
-              }}
-            >
-              Deliver
-            </a>
-          </nav>
+          <DetailsPanel
+            timeline={result?.timeline ?? null}
+            shots={result?.shots ?? null}
+            masterAudioSelected={masterAudioApplied}
+          />
+        </div>
 
-          {!jobId && (
-            <section className="welcome-grid" id="create" aria-label="Start a new edit">
-              <UploadPanel onCreated={handleJobCreated} />
-              <aside className="panel session-card">
-                <div className="session-card-top">
-                  <span className="eyebrow">YOUR EDITING DESK</span>
-                  <span className="ornament" aria-hidden="true">✳</span>
-                </div>
-                <h2>One performance.<br /><em>A hundred moments.</em></h2>
-                <p>
-                  The clipper reads the energy in your footage, finds the shots worth keeping,
-                  and cuts a 9:16 story to the music.
-                </p>
-                <div className="session-facts">
-                  <div><strong>02</strong><span>EDIT STYLES</span></div>
-                  <div><strong>9:16</strong><span>VERTICAL OUTPUT</span></div>
-                  <div><strong>03</strong><span>EXPORT FORMATS</span></div>
-                </div>
-                <div className="card-bottom-note">HUMAN-IN-THE-LOOP BY DESIGN</div>
-              </aside>
-            </section>
-          )}
-
-          {jobId && !result && (
-            <section className="processing-grid" id="create" aria-label="Edit progress">
-              <PipelineProgress
-                status={status}
-                connectionError={connectionError}
-                resultError={resultError}
-                loadingResult={loadingResult}
-                onRetryResult={retryResult}
-                onStartOver={startNewEdit}
-              />
-              <div className="panel waiting-panel">
-                <div className="waiting-orbit" aria-hidden="true"><span /><span /><span /></div>
-                <p className="eyebrow">NEXT UP</p>
-                <h2>Your vertical preview</h2>
-                <p>The finished cut will appear here with its selected shots and export options.</p>
-                <span className="format-stamp">MP4&nbsp; / &nbsp;FCPXML&nbsp; / &nbsp;JSON</span>
-              </div>
-            </section>
-          )}
-
-          {result && (
-            <section className="result-layout" aria-label="Edit results">
-              <div className="result-main">
-                <div className="result-banner">
-                  <div>
-                    <p className="eyebrow">CUT COMPLETE</p>
-                    <h2>Your set, <em>reframed.</em></h2>
-                  </div>
-                  <span className="status-pill status-pill--complete">
-                    <span className="status-dot" aria-hidden="true" />
-                    Ready to review
-                  </span>
-                </div>
-                <div id="timeline">
-                  <TimelineHeatmap
-                    shots={result.shots}
-                    timeline={result.timeline}
-                    selectedShotId={selectedShotId}
-                    activeClipId={activeClipId}
-                    onSelectShot={selectShot}
-                    onSelectClip={selectClip}
-                  />
-                </div>
-              </div>
-              <aside className="editing-dock" aria-label="Preview and edit controls">
-                <VideoPreview
-                  videoUrl={result.video_url}
-                  version={version}
-                  timeline={result.timeline}
-                  activeClip={activeClip}
-                />
-                <PromptEditor
-                  jobId={jobId ?? ""}
-                  timeline={result.timeline}
-                  onResult={applyResult}
-                />
-                <div id="exports">
-                  <ExportModal jobId={jobId ?? ""} aiDisclosure={result.timeline.ai_disclosure_badge} />
-                </div>
-              </aside>
-            </section>
-          )}
-
-          <footer className="studio-footer">
-            <span>HACKSTAGE CLIPPER</span>
-            <span>AI-ASSISTED EDITING · HUMAN-LED FINISH</span>
-          </footer>
-        </main>
-      </div>
+        <TimelineHeatmap
+          shots={result?.shots ?? null}
+          timeline={result?.timeline ?? null}
+          selectedShotId={selectedShotId}
+          activeClipId={activeClipId}
+          onSelectShot={selectShot}
+          onSelectClip={selectClip}
+        />
+      </main>
     </div>
   );
 }

@@ -3,65 +3,54 @@ import { exportUrl } from "../api/client";
 const exportOptions = [
   {
     format: "mp4" as const,
-    index: "A",
     title: "Ready to post",
-    detail: "Vertical MP4 · 9:16",
-    action: "DOWNLOAD",
+    detail: "Vertical video",
   },
   {
     format: "fcpxml" as const,
-    index: "B",
-    title: "Open in an editor",
-    detail: "FCPXML · Premiere / Resolve / Final Cut",
-    action: "EXPORT",
+    title: "Continue in an editor",
+    detail: "Final Cut, Resolve, Premiere",
   },
   {
     format: "json" as const,
-    index: "C",
-    title: "Take the timeline",
-    detail: "JSON · Universal edit decision list",
-    action: "EXPORT",
+    title: "Keep the timeline",
+    detail: "Portable edit data",
   },
 ];
 
-export default function ExportModal({
-  jobId,
-  aiDisclosure,
-}: {
-  jobId: string;
-  aiDisclosure: boolean;
-}) {
+export default function ExportModal({ jobId, ready }: { jobId: string; ready: boolean }) {
+  if (!ready) {
+    return (
+      <button className="header-button" type="button" disabled>
+        <span aria-hidden="true">↓</span> Export
+        <span className="button-caret" aria-hidden="true">⌄</span>
+      </button>
+    );
+  }
+
   return (
-    <section className="panel export-panel" aria-labelledby="export-title">
-      <div className="panel-heading">
-        <div>
-          <p className="eyebrow">05 / TAKE IT WITH YOU</p>
-          <h2 id="export-title">Deliver the cut.</h2>
-        </div>
-        <span className="export-mark" aria-hidden="true">↗</span>
-      </div>
-      <div className="export-options">
+    <details className="export-dropdown">
+      <summary className="header-button">
+        <span aria-hidden="true">↓</span> Export
+        <span className="button-caret" aria-hidden="true">⌄</span>
+      </summary>
+      <div className="export-menu">
         {exportOptions.map((option) => (
           <a
-            className="export-option"
+            className="export-menu-option"
             href={exportUrl(jobId, option.format)}
             download
             key={option.format}
           >
-            <span className="export-index">{option.index}</span>
-            <span className="export-copy">
+            <span className="export-menu-format">{option.format.toUpperCase()}</span>
+            <span className="export-menu-copy">
               <strong>{option.title}</strong>
               <small>{option.detail}</small>
             </span>
-            <span className="export-action" aria-hidden="true">{option.action} ↗</span>
+            <span aria-hidden="true">↗</span>
           </a>
         ))}
       </div>
-      {aiDisclosure && (
-        <p className="disclosure-note">
-          <span aria-hidden="true">✳</span> AI-assistance disclosure is enabled for this edit.
-        </p>
-      )}
-    </section>
+    </details>
   );
 }
