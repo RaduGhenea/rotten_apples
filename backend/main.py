@@ -1,19 +1,25 @@
-"""FastAPI app, routes and job orchestration. Owner: Dev 3.
+"""FastAPI app, routes and 5-variant job orchestration.
 
 Run from backend/:  uvicorn main:app --reload --port 8000
 """
 
+from __future__ import annotations
+
 import json
 import logging
+import os
+import re
 import shutil
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import TypeAdapter
 
 import config
 from schemas import (
@@ -27,13 +33,59 @@ from schemas import (
     ShotsResult,
     TemplateName,
     Timeline,
+    VariantResult,
 )
 from services import audio_analyzer, director, exporters, gemini_ranker, ingest, renderer, visual_segmenter
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("clipper")
 
-app = FastAPI(title="HACKSTAGE Clipper")
+TERMINAL_STAGES = ("done", "failed", "error")
+_VARIANTS_ADAPTER = TypeAdapter(list[VariantResult])
+_JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via temp sibling file + os.replace so concurrent readers never see partial JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _recover_interrupted_jobs() -> None:
+    """Mark unfinished in-process jobs as error after a server restart so clients don't poll forever."""
+    for status_file in config.WORKSPACE_DIR.glob("*/status.json"):
+        try:
+            status = JobStatus.model_validate_json(status_file.read_text())
+        except Exception:
+            continue
+        if status.stage not in TERMINAL_STAGES:
+            msg = "Interrupted by a server restart. Please upload again."
+            _atomic_write(
+                status_file,
+                JobStatus(
+                    stage="error",
+                    progress=100,
+                    error=msg,
+                    error_stage=status.stage,
+                    error_message=msg,
+                    warnings=status.warnings,
+                ).model_dump_json(),
+            )
+            log.warning("Marked interrupted job %s as error", status_file.parent.name)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _recover_interrupted_jobs()
+    yield
+
+
+app = FastAPI(title="HACKSTAGE Clipper", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.CORS_ORIGINS,
@@ -47,26 +99,54 @@ app.mount("/static", StaticFiles(directory=config.WORKSPACE_DIR), name="static")
 
 
 def _job_dir(job_id: str) -> Path:
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(404, f"Unknown job {job_id}")
     d = config.job_dir(job_id)
     if not d.is_dir():
         raise HTTPException(404, f"Unknown job {job_id}")
     return d
 
 
-def _set_status(job_id: str, stage: JobStage, progress: int, error: str | None = None) -> None:
-    status = JobStatus(stage=stage, progress=progress, error=error)
-    (config.job_dir(job_id) / "status.json").write_text(status.model_dump_json())
+def _set_status(
+    job_id: str,
+    stage: JobStage,
+    progress: int,
+    error: str | None = None,
+    *,
+    error_stage: str | None = None,
+    error_message: str | None = None,
+    warnings: list[str] | None = None,
+) -> None:
+    status = JobStatus(
+        stage=stage,
+        progress=max(0, min(100, progress)),
+        error=error,
+        error_stage=error_stage,
+        error_message=error_message,
+        warnings=warnings or [],
+    )
+    _atomic_write(config.job_dir(job_id) / "status.json", status.model_dump_json())
 
 
 def _write(path: Path, model) -> None:
-    path.write_text(model.model_dump_json(indent=2))
+    _atomic_write(path, model.model_dump_json(indent=2))
+
+
+def _write_variants(d: Path, variants: list[VariantResult]) -> None:
+    _atomic_write(d / "variants.json", _VARIANTS_ADAPTER.dump_json(variants, indent=2).decode("utf-8"))
+
+
+def _read_variants(d: Path) -> list[VariantResult]:
+    p = d / "variants.json"
+    if not p.is_file():
+        return []
+    return _VARIANTS_ADAPTER.validate_json(p.read_bytes())
 
 
 def _read_status(d: Path) -> JobStatus:
     return JobStatus.model_validate_json((d / "status.json").read_text())
 
 
-# One re-edit at a time per job (mutate + render rewrite the same files).
 _reedit_locks: dict[str, threading.Lock] = {}
 _reedit_locks_guard = threading.Lock()
 
@@ -76,57 +156,135 @@ def _reedit_lock(job_id: str) -> threading.Lock:
         return _reedit_locks.setdefault(job_id, threading.Lock())
 
 
-def _video_url(job_id: str) -> str:
+def _video_url(job_id: str, variant_id: str | None = None) -> str:
+    if variant_id:
+        return f"/static/{job_id}/variants/{variant_id}/output.mp4"
     return f"/static/{job_id}/output.mp4"
+
+
+def _export_url(job_id: str, fmt: ExportFormat, variant_id: str) -> str:
+    return f"/api/jobs/{job_id}/export/{fmt}?variant_id={variant_id}"
+
+
+def _primary_index(variants: list[VariantResult], preferred_template: str) -> int:
+    if preferred_template in ("kinetic_lyrics", "kinetic_lyric"):
+        for idx, v in enumerate(variants):
+            if v.variant_type == "kinetic_lyric":
+                return idx
+    elif preferred_template == "long_take_pov":
+        for idx, v in enumerate(variants):
+            if v.variant_type == "long_take_pov":
+                return idx
+    return 0
+
+
+def _mirror_primary_to_root(d: Path, primary: VariantResult) -> None:
+    """Mirror the primary variant's artifacts at root `workspace/{job_id}/` for backwards compatibility."""
+    v_dir = d / "variants" / primary.variant_id
+    _write(d / "timeline.json", primary.timeline)
+    for fname in ("output.mp4", "export.fcpxml", "export.json"):
+        src = v_dir / fname
+        dst = d / fname
+        if src.is_file():
+            shutil.copy2(src, dst)
 
 
 # --- pipeline -----------------------------------------------------------------
 
 
+def _render_single_variant(job_id: str, d: Path, spec: director.VariantPlanSpec) -> VariantResult:
+    v_dir = d / "variants" / spec.variant_id
+    v_dir.mkdir(parents=True, exist_ok=True)
+    _write(v_dir / "timeline.json", spec.timeline)
+    renderer.render_timeline(spec.timeline, str(v_dir))
+    exporters.export_fcpxml(spec.timeline, str(v_dir))
+    exporters.export_json_bundle(spec.timeline, str(v_dir))
+    return VariantResult(
+        variant_id=spec.variant_id,
+        variant_type=spec.variant_type,
+        label=spec.label,
+        style_preset=spec.style_preset,
+        warning=spec.warning,
+        timeline=spec.timeline,
+        video_url=_video_url(job_id, spec.variant_id),
+        fcpxml_url=_export_url(job_id, "fcpxml", spec.variant_id),
+        json_url=_export_url(job_id, "json", spec.variant_id),
+    )
+
+
 def run_pipeline(job_id: str) -> None:
     d = config.job_dir(job_id)
-    params = json.loads((d / "job.json").read_text())
+    current_stage = "ingest"
+    current_progress = 5
+    warnings: list[str] = []
+
     try:
-        _set_status(job_id, "ingest", 5)
+        params = json.loads((d / "job.json").read_text())
+
+        current_stage, current_progress = "ingest", 5
+        _set_status(job_id, "ingest", current_progress)
         ingest.create_proxies(str(d / "source.mp4"), str(d), params.get("audio_path"))
 
-        _set_status(job_id, "audio", 20)
-        audio = audio_analyzer.analyze_audio(
-            str(d / "audio.wav"), extract_lyrics=params["template"] == "kinetic_lyrics"
-        )
+        current_stage, current_progress = "audio", 20
+        _set_status(job_id, "audio", current_progress)
+        audio = audio_analyzer.analyze_audio(str(d / "audio.wav"), extract_lyrics=True)
+        warnings.extend(audio.warnings)
         _write(d / "audio_analysis.json", audio)
 
-        _set_status(job_id, "vision", 40)
+        current_stage, current_progress = "vision", 40
+        _set_status(job_id, "vision", current_progress, warnings=warnings)
         raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
         shots = gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
         _write(d / "shots.json", shots)
 
-        _set_status(job_id, "director", 65)
+        current_stage, current_progress = "director", 65
+        _set_status(job_id, "director", current_progress, warnings=warnings)
         audio_path = params.get("audio_path")
-        timeline = director.generate_timeline(
-            audio,
-            shots,
-            params["template"],
-            params.get("artist_prompt", ""),
+        audio_source = Path(audio_path).name if audio_path else "source.mp4"
+        specs = director.generate_variants(
+            audio=audio,
+            shots=shots,
+            user_prompt=params.get("artist_prompt", ""),
             job_id=job_id,
-            audio_source=Path(audio_path).name if audio_path else "source.mp4",
+            audio_source=audio_source,
         )
-        _write(d / "timeline.json", timeline)
+        for spec in specs:
+            if spec.warning and spec.warning not in warnings:
+                warnings.append(spec.warning)
 
-        _set_status(job_id, "render", 80)
-        renderer.render_timeline(timeline, str(d))
+        current_stage, current_progress = "render", 72
+        _set_status(job_id, "render", current_progress, warnings=warnings)
+        variants: list[VariantResult] = []
+        total_specs = max(1, len(specs))
+        for idx, sp in enumerate(specs, start=1):
+            variants.append(_render_single_variant(job_id, d, sp))
+            current_progress = 72 + round(25 * idx / total_specs)
+            _set_status(job_id, "render", current_progress, warnings=warnings)
 
-        _set_status(job_id, "done", 100)
-    except Exception as exc:  # keep the server alive for the demo
-        log.exception("Pipeline failed for job %s", job_id)
-        _set_status(job_id, "error", 100, str(exc))
+        _write_variants(d, variants)
+        primary = variants[_primary_index(variants, params.get("template", "pov_concert_cut"))]
+        _mirror_primary_to_root(d, primary)
+
+        _set_status(job_id, "done", 100, warnings=warnings)
+    except Exception as exc:
+        log.exception("Pipeline failed at stage '%s' for job %s", current_stage, job_id)
+        err_msg = str(exc) or exc.__class__.__name__
+        _set_status(
+            job_id,
+            "failed",
+            current_progress,
+            error=f"[{current_stage}] {err_msg}",
+            error_stage=current_stage,
+            error_message=err_msg,
+            warnings=warnings,
+        )
 
 
 # --- routes -------------------------------------------------------------------
 
 
 @app.post("/api/jobs", response_model=JobCreated)
-async def create_job(
+def create_job(
     background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
     audio: UploadFile | None = File(None),
@@ -148,7 +306,7 @@ async def create_job(
             shutil.copyfileobj(audio.file, f)
 
     params = {"template": template, "artist_prompt": artist_prompt, "audio_path": audio_path}
-    (d / "job.json").write_text(json.dumps(params, indent=2))
+    _atomic_write(d / "job.json", json.dumps(params, indent=2))
     _set_status(job_id, "ingest", 0)
 
     background_tasks.add_task(run_pipeline, job_id)
@@ -163,57 +321,132 @@ def get_status(job_id: str) -> JobStatus:
 @app.get("/api/jobs/{job_id}/result", response_model=JobResult)
 def get_result(job_id: str) -> JobResult:
     d = _job_dir(job_id)
-    if _read_status(d).stage != "done":
-        raise HTTPException(409, "Job not finished yet")
+    status = _read_status(d)
+    if status.stage != "done":
+        raise HTTPException(409, f"Job not finished yet (stage={status.stage})")
+    variants = _read_variants(d)
+    timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
+    shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
+    video_url = variants[0].video_url if not (d / "output.mp4").is_file() and variants else _video_url(job_id)
     return JobResult(
-        timeline=Timeline.model_validate_json((d / "timeline.json").read_text()),
-        shots=ShotsResult.model_validate_json((d / "shots.json").read_text()),
-        video_url=_video_url(job_id),
+        timeline=timeline,
+        shots=shots,
+        video_url=video_url,
+        variants=variants,
+        warnings=status.warnings,
     )
 
 
 @app.post("/api/jobs/{job_id}/reedit", response_model=JobResult)
 def reedit(job_id: str, body: ReeditRequest) -> JobResult:
     d = _job_dir(job_id)
-    if _read_status(d).stage != "done":
+    status = _read_status(d)
+    if status.stage != "done":
         raise HTTPException(409, "Job not finished yet")
     lock = _reedit_lock(job_id)
     if not lock.acquire(blocking=False):
         raise HTTPException(409, "A re-edit is already running for this job")
     try:
-        timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
         shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
         audio = AudioAnalysis.model_validate_json((d / "audio_analysis.json").read_text())
+        variants = _read_variants(d)
 
+        target_idx: int | None = None
+        if variants:
+            if body.variant_id:
+                target_idx = next(
+                    (i for i, v in enumerate(variants) if v.variant_id == body.variant_id),
+                    None,
+                )
+                if target_idx is None:
+                    raise HTTPException(404, f"Unknown variant_id '{body.variant_id}'")
+            else:
+                target_idx = 0
+
+        if target_idx is not None:
+            target_variant = variants[target_idx]
+            v_dir = d / "variants" / target_variant.variant_id
+            v_dir.mkdir(parents=True, exist_ok=True)
+            new_timeline = director.mutate_timeline(target_variant.timeline, shots, body.prompt, audio=audio)
+            try:
+                renderer.render_timeline(new_timeline, str(v_dir))
+                exporters.export_fcpxml(new_timeline, str(v_dir))
+                exporters.export_json_bundle(new_timeline, str(v_dir))
+            except Exception as exc:
+                log.exception("Re-render failed for job %s variant %s", job_id, target_variant.variant_id)
+                raise HTTPException(500, f"Render failed: {exc}") from exc
+
+            _write(v_dir / "timeline.json", new_timeline)
+            updated_variant = target_variant.model_copy(
+                update={"timeline": new_timeline, "warning": new_timeline.warning}
+            )
+            variants[target_idx] = updated_variant
+            _write_variants(d, variants)
+            _mirror_primary_to_root(d, updated_variant)
+            return JobResult(
+                timeline=new_timeline,
+                shots=shots,
+                video_url=updated_variant.video_url,
+                variants=variants,
+                warnings=status.warnings,
+            )
+
+        timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
         new_timeline = director.mutate_timeline(timeline, shots, body.prompt, audio=audio)
-        # Render first: if it fails, the previous timeline.json stays consistent with output.mp4.
         try:
             renderer.render_timeline(new_timeline, str(d))
         except Exception as exc:
             log.exception("Re-render failed for job %s", job_id)
             raise HTTPException(500, f"Render failed: {exc}") from exc
         _write(d / "timeline.json", new_timeline)
-        return JobResult(timeline=new_timeline, shots=shots, video_url=_video_url(job_id))
+        return JobResult(
+            timeline=new_timeline,
+            shots=shots,
+            video_url=_video_url(job_id),
+            variants=[],
+            warnings=status.warnings,
+        )
     finally:
         lock.release()
 
 
 @app.get("/api/jobs/{job_id}/export/{fmt}")
-def export(job_id: str, fmt: ExportFormat) -> FileResponse:
+def export(
+    job_id: str,
+    fmt: ExportFormat,
+    variant_id: str | None = Query(default=None),
+) -> FileResponse:
     d = _job_dir(job_id)
-    timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
+    if _read_status(d).stage != "done":
+        raise HTTPException(409, "Job not finished yet")
+
+    target_dir = d
+    file_prefix = job_id
+
+    if variant_id:
+        if not _JOB_ID_RE.fullmatch(variant_id):
+            raise HTTPException(404, f"Unknown variant '{variant_id}' for job {job_id}")
+        v_dir = d / "variants" / variant_id
+        if not v_dir.is_dir() or not (v_dir / "timeline.json").is_file():
+            raise HTTPException(404, f"Unknown variant '{variant_id}' for job {job_id}")
+        target_dir = v_dir
+        file_prefix = f"{job_id}_{variant_id}"
+
+    timeline = Timeline.model_validate_json((target_dir / "timeline.json").read_text())
     if fmt == "fcpxml":
-        path = exporters.export_fcpxml(timeline, str(d))
+        fcpxml_file = target_dir / "export.fcpxml"
+        path = str(fcpxml_file) if fcpxml_file.is_file() else exporters.export_fcpxml(timeline, str(target_dir))
     elif fmt == "json":
-        path = exporters.export_json_bundle(timeline, str(d))
+        json_file = target_dir / "export.json"
+        path = str(json_file) if json_file.is_file() else exporters.export_json_bundle(timeline, str(target_dir))
     else:
-        path = str(d / "output.mp4")
+        path = str(target_dir / "output.mp4")
+
     if not Path(path).exists():
         raise HTTPException(404, f"{fmt} export not available yet")
-    return FileResponse(path, filename=f"{job_id}{Path(path).suffix}")
+    return FileResponse(path, filename=f"{file_prefix}{Path(path).suffix}")
 
 
 @app.get("/api/health")
 def health() -> dict:
     return {"ok": True, "gemini_key_set": bool(config.GEMINI_API_KEY)}
-

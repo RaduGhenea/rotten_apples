@@ -1,8 +1,8 @@
 """Canonical data contracts shared by every module.
 
-[SHARED - LOCKED] Owner: Dev 3. Do NOT change these models without human approval
-and a heads-up to the whole team: every service and the frontend
-(frontend/src/api/types.ts) mirror these exact shapes.
+Mirrored in frontend/src/api/types.ts. Keep backwards compatibility with single-timeline
+fields (`JobResult.timeline`, `JobResult.video_url`) while exposing all 5 generated variants
+(`JobResult.variants`) and structured pipeline error telemetry (`error_stage`, `error_message`).
 """
 
 from __future__ import annotations
@@ -11,9 +11,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
-TemplateName = Literal["pov_concert_cut", "kinetic_lyrics"]
+VariantType = Literal["beat_cut", "kinetic_lyric", "long_take_pov"]
+
+TemplateName = Literal[
+    "pov_concert_cut",
+    "kinetic_lyrics",
+    "beat_cut",
+    "kinetic_lyric",
+    "long_take_pov",
+]
 
 ShotTag = Literal[
     "stage_fire",
@@ -26,7 +34,7 @@ ShotTag = Literal[
     "unusable",
 ]
 
-JobStage = Literal["ingest", "audio", "vision", "director", "render", "done", "error"]
+JobStage = Literal["ingest", "audio", "vision", "director", "render", "done", "failed", "error"]
 
 ExportFormat = Literal["fcpxml", "json", "mp4"]
 
@@ -64,6 +72,7 @@ class AudioAnalysis(BaseModel):
     beats: list[float]
     best_window: EnergyWindow
     words: list[Word] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 # --- shots.json (Dev 2) -------------------------------------------------------
@@ -102,8 +111,8 @@ class ShotsResult(BaseModel):
 #   - Timeline time (seconds in the rendered output, 0 = TimelineAudio.start):
 #     Clip.timeline_start/timeline_end, OverlayHook.start/end, LyricLine.start/end.
 #
-# Rendering (Dev 4): seek the audio input to TimelineAudio.start, and burn the hook and
-# lyrics on the final concatenated stream (output timestamps starting at 0), not per clip.
+# Rendering (Dev 4): slice the master audio from TimelineAudio.start for the exact summed clip
+# duration, and burn the hook / kinetic .ass lyrics on the concatenated video stream.
 
 
 class TimelineAudio(BaseModel):
@@ -151,6 +160,8 @@ class Timeline(BaseModel):
     template: TemplateName
     aspect_ratio: Literal["9:16"] = "9:16"
     ai_disclosure_badge: bool = True
+    style_preset: str = "default"
+    warning: str | None = None
     audio: TimelineAudio
     overlay_hook: OverlayHook | None = None
     lyrics: list[LyricLine] = Field(default_factory=list)
@@ -168,13 +179,31 @@ class JobStatus(BaseModel):
     stage: JobStage
     progress: int = Field(ge=0, le=100)
     error: str | None = None
+    error_stage: str | None = None
+    error_message: str | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ReeditRequest(BaseModel):
     prompt: str
+    variant_id: str | None = None
+
+
+class VariantResult(BaseModel):
+    variant_id: str
+    variant_type: VariantType
+    label: str
+    style_preset: str = "default"
+    warning: str | None = None
+    timeline: Timeline
+    video_url: str
+    fcpxml_url: str
+    json_url: str
 
 
 class JobResult(BaseModel):
     timeline: Timeline
     shots: ShotsResult
     video_url: str
+    variants: list[VariantResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

@@ -65,7 +65,7 @@ Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by d
 `ai_disclosure_badge` in `timeline.json`).
 
 **AI models**
-- Google Gemini `gemini-2.5-flash` (via `google-genai`): shot tagging, timeline generation, re-edit
+- Google Gemini `gemini-3.5-flash-lite` (via `google-genai`): shot tagging, timeline generation, re-edit
 - OpenAI Whisper via `faster-whisper` (`tiny`/`base`): lyric word timestamps
 
 **Open-source libraries**

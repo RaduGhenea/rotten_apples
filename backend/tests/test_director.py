@@ -119,3 +119,72 @@ def test_mutate_with_gemini_plan(monkeypatch, audio, shots):
 def test_mutate_without_audio_is_noop(shots):
     tl = fixtures.load_timeline()
     assert director.mutate_timeline(tl, shots, "faster") == tl
+
+
+def test_reused_long_shot_uses_different_moments(audio):
+    from schemas import Shot, ShotsResult
+
+    one_take = ShotsResult(
+        video_width=1920, video_height=1080, fps=30,
+        shots=[
+            Shot(shot_id="s_000", start=0, end=60, sharpness=1, motion=1, keyframe_path="k.jpg", composite_score=0.9),
+            Shot(shot_id="s_001", start=60, end=62, sharpness=1, motion=1, keyframe_path="k.jpg", composite_score=0.5),
+        ],
+    )
+    tl = director.generate_timeline(audio, one_take, "pov_concert_cut")
+    long_take = [c.in_sec for c in tl.clips if c.shot_id == "s_000"]
+    assert len(long_take) > 1
+    assert len(set(long_take)) == len(long_take), "each reuse of a long take shows a different moment"
+
+
+def test_thinking_config_matches_model(monkeypatch):
+    from google.genai import types
+
+    monkeypatch.setattr(config, "GEMINI_MODEL", "gemini-2.5-flash")
+    assert director._thinking_off(types).thinking_budget == 0
+    monkeypatch.setattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+    assert director._thinking_off(types).thinking_level is not None
+
+
+def test_no_shots_raises_instead_of_looping(audio):
+    from schemas import ShotsResult
+
+    empty = ShotsResult(video_width=1920, video_height=1080, fps=30, shots=[])
+    with pytest.raises(ValueError, match="No usable shots"):
+        director.generate_timeline(audio, empty, "pov_concert_cut")
+    with pytest.raises(ValueError, match="No usable shots"):
+        director._fit_sequence(["s_001"], [], 5)
+
+
+def test_cuts_never_run_past_their_shot(audio):
+    from schemas import Shot, ShotsResult
+
+    # Shots shorter than a slot, the last one ending exactly at the end of the video.
+    short = ShotsResult(
+        video_width=1920, video_height=1080, fps=30,
+        shots=[
+            Shot(shot_id=f"s_{i:03d}", start=i * 0.5, end=i * 0.5 + 0.5, sharpness=1, motion=1,
+                 keyframe_path="k.jpg", composite_score=1 - i / 10)
+            for i in range(6)
+        ],
+    )
+    tl = director.generate_timeline(audio, short, "pov_concert_cut")
+    by_id = {s.shot_id: s for s in short.shots}
+    for c in tl.clips:
+        assert c.in_sec >= 0
+        assert c.out_sec <= max(by_id[c.shot_id].end, c.out_sec - c.in_sec) + 1e-3
+        assert c.out_sec <= 3.0 + 1e-3, "never past the end of the video (last shot ends at 3.0)"
+
+
+def test_duplicate_beats_do_not_create_zero_length_cuts(shots):
+    beats = [10 + 0.5 * i for i in range(20)]
+    audio = AudioAnalysis(duration=60, bpm=120, beats=sorted(beats + beats[:10]),
+                          best_window=EnergyWindow(start=10, end=20, energy_score=0.5))
+    tl = director.generate_timeline(audio, shots, "pov_concert_cut")
+    assert all(c.timeline_end - c.timeline_start > 0.1 for c in tl.clips)
+
+
+def test_fallback_caption_with_colon(audio, shots):
+    tl = director.generate_timeline(audio, shots, "pov_concert_cut")
+    new = director.mutate_timeline(tl, shots, "caption: best night ever", audio=audio)
+    assert new.overlay_hook.text == "best night ever"

@@ -142,7 +142,14 @@ def _resolve_asset_path(job_path: Path, filename: str) -> Path:
     candidate = Path(filename)
     if candidate.is_absolute():
         return candidate
-    return (job_path / filename).resolve()
+    in_job = (job_path / filename).resolve()
+    if in_job.is_file():
+        return in_job
+    if job_path.parent.name == "variants":
+        in_root = (job_path.parent.parent / filename).resolve()
+        if in_root.is_file():
+            return in_root
+    return in_job
 
 
 # --- crop -> transform ------------------------------------------------------------
