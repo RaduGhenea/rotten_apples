@@ -141,7 +141,7 @@ export default function UploadPanel({
         }}
       />
       <div
-        className={`source-file${dragging ? " is-dragging" : ""}${video ? " has-file" : ""}`}
+        className={`upload-zone${dragging ? " is-dragging" : ""}`}
         onDragOver={(event) => {
           event.preventDefault();
           setDragging(true);
@@ -149,18 +149,14 @@ export default function UploadPanel({
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
       >
-        <span className="source-indicator" aria-hidden="true" />
-        <span className="source-copy">
-          <strong>{video ? video.name : "No video selected"}</strong>
-          <small>{video ? formatBytes(video.size) : "Choose a video to start an edit"}</small>
-        </span>
+        <span className="upload-icon" aria-hidden="true">↑</span>
+        <strong>{video ? video.name : "Upload concert video"}</strong>
+        <p>{video ? formatBytes(video.size) : "Drop a video or choose a file."}</p>
+        <label className="upload-choose-button" htmlFor="video-upload">Choose video</label>
       </div>
 
       <div className="style-picker">
-        <div className="style-picker-heading">
-          <span className="field-label">STYLE PRESETS</span>
-          <small>{selectedStyle ? "1 selected · click again to clear" : "None selected"}</small>
-        </div>
+        <div className="section-label">Video style</div>
         <div className="style-grid" role="group" aria-label="Select one style preset; click again to clear">
           {stylePresets.map((style) => {
             const selected = selectedStyle === style.id;
@@ -182,7 +178,7 @@ export default function UploadPanel({
 
       <label className="clip-count-control" htmlFor="clip-count">
         <span className="clip-count-label">
-          <span className="field-label">CLIPS TO GENERATE</span>
+          <span className="section-label">Number of clips</span>
           <output htmlFor="clip-count">{clipCount}</output>
         </span>
         <input
@@ -198,7 +194,7 @@ export default function UploadPanel({
         <span className="range-labels" aria-hidden="true"><span>1</span><span>5</span></span>
       </label>
 
-      <label className="field-label" htmlFor="artist-focus">PROMPT</label>
+      <label className="section-label" htmlFor="artist-focus">Creative direction</label>
       <textarea
         className="focus-input artist-prompt"
         id="artist-focus"
@@ -213,7 +209,7 @@ export default function UploadPanel({
       <div className="audio-picker-row">
         <label className="audio-picker" htmlFor="audio-upload">
           <span>
-            <strong>{audio ? audio.name : "Add master audio"}</strong>
+            <strong>{audio ? audio.name : "Master audio"}</strong>
             <small>{audio ? formatBytes(audio.size) : "Optional"}</small>
           </span>
           <span className="audio-action">{audio ? "READY" : "＋"}</span>
