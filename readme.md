@@ -76,7 +76,7 @@ Add your `GEMINI_API_KEY` to `.env` to enable Gemini features. Then start the ba
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r ../requirements.txt
 uvicorn main:app --reload --port 8000
 ```
 
@@ -103,7 +103,7 @@ A small native window for lyric clips: paste lyrics, pick a video, generate. It 
 backend itself, so nothing else needs to be running.
 
 ```bash
-cd backend && uv pip install -r requirements.txt -r ../desktop/requirements.txt && cd ..
+cd backend && uv pip install -r ../requirements.txt && cd ..
 backend/.venv/bin/python desktop/app.py              # macOS / Linux
 backend\.venv\Scripts\python desktop\app.py          # Windows
 backend/.venv/bin/python desktop/app.py <job_id>     # reopen a finished job's clips
@@ -129,7 +129,7 @@ endpoints it uses are in `backend/clips_api.py`.
 
 ```bash
 cd backend
-grep -v '^opentimelineio' requirements.txt > /tmp/afterglow-requirements.txt
+grep -v '^opentimelineio' ../requirements.txt > /tmp/afterglow-requirements.txt
 python -m pip install -r /tmp/afterglow-requirements.txt
 ```
 

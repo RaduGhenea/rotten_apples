@@ -1,0 +1,47 @@
+# Centralized project requirements (Backend + Lyrics x Footage Engine + Desktop App + Export + Tests)
+# Python 3.11 or 3.12 recommended (pure-NumPy fallbacks included for newer Pythons).
+# Install from repository root:
+#   python -m pip install -r requirements.txt
+
+# --- Web / API (Backend) ---
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+python-multipart>=0.0.9
+python-dotenv>=1.0
+
+# --- Media & Audio (Dev 1, Dev 2) ---
+scenedetect>=0.6.4
+opencv-python-headless>=4.9
+librosa>=0.10.2
+soundfile>=0.12
+faster-whisper>=1.0
+Pillow>=10.3
+numpy>=1.26
+
+# --- AI ---
+google-genai>=1.0
+
+# --- Lyrics x Footage Engine (optional: without them the director's kinetic variants are used) ---
+torch>=2.2  # MMS forced aligner (song_map.py)
+transformers>=4.40
+demucs>=4.1  # vocal separation before lyric alignment (song_map.py)
+mlx-vlm>=0.3; sys_platform == "darwin" and platform_machine == "arm64"  # Qwen3-VL shot descriptions
+
+# --- Desktop App (desktop/app.py) ---
+pywebview>=5.0
+# Linux desktop backend (install one if using desktop/app.py on Linux):
+#   pywebview[gtk]  (needs system GTK + WebKit2GTK)
+#   pywebview[qt]
+
+# --- Export (Dev 4) ---
+opentimelineio>=0.17
+
+# --- Dev / Tests ---
+pytest>=8.0
+
+# --- Non-Python System & Frontend Dependencies (reference only, not installed by pip) ---
+# System binaries: ffmpeg, ffprobe
+# Frontend (installed via `cd frontend && npm install`, defined in frontend/package.json):
+#   react ^19.3.1, react-dom ^19.3.1, vite ^8.4.2, typescript ^7.0.2,
+#   tailwindcss ^4.3.5, @tailwindcss/vite ^4.3.5, @vitejs/plugin-react ^6.3.1
