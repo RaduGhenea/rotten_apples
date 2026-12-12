@@ -209,14 +209,26 @@ disclosure under EU AI Act Art. 9.2.
 ### AI models
 
 - **Google Gemini `gemini-3.5-flash-lite`** (via `google-genai`, configurable with `GEMINI_MODEL`):
-  visual tagging from contact sheets, creative edit decisions, and prompt-based re-editing.
-- **Whisper `tiny`** via `faster-whisper`: local word-level lyric timestamps for the selected
-  audio window.
+  visual tagging from contact sheets, creative edit decisions, prompt-based re-editing, lyric-span
+  and shot planning in the lyrics engine, and shot descriptions when `VISION_PROVIDER=gemini`.
+- **Meta MMS forced aligner** (`MahmoudAshraf/mms-300m-1130-forced-aligner`, wav2vec2, via
+  `transformers` + `torch`): times every word of the artist's lyric sheet over the whole song
+  (`services/song_map.py`).
+- **Demucs `htdemucs`** (Meta, via `demucs`): separates the vocals before lyric alignment.
+- **Qwen3-VL-4B-Instruct** (4-bit MLX, `mlx-community/Qwen3-VL-4B-Instruct-4bit`, via `mlx-vlm`):
+  local shot descriptions (subject, visible singing, shot size, mood, lighting) for the engine
+  (`services/footage_map.py`).
+- **Whisper** via `faster-whisper` (`base` by default, `WHISPER_MODEL`): local word-level lyric
+  timestamps for the selected audio window in the 5-variant pipeline.
 
 ### Open-source software
 
 - Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect, OpenCV,
-  librosa, soundfile, NumPy, Pillow, faster-whisper, google-genai, pytest.
+  librosa, soundfile, NumPy, Pillow, faster-whisper, google-genai, pytest, torch, transformers,
+  demucs, mlx-vlm.
+- Desktop app: pywebview.
+- Font: Roboto Condensed (SIL Open Font License, `backend/assets/fonts/`), the default burned-in
+  text font; the desktop editor can switch to any font already installed on the computer.
 - Export dependency: OpenTimelineIO is listed in `requirements.txt`, but the current FCPXML exporter
   does not import it and uses Python’s built-in XML library instead.
 - Media: FFmpeg.
