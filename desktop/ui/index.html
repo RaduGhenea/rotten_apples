@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Afterglow</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="app">
+    <section class="pane input-pane">
+      <h1 class="title">Afterglow</h1>
+      <textarea id="lyrics" placeholder="Lyrics" spellcheck="false"></textarea>
+      <label class="file" id="file-label">
+        <input type="file" id="video" accept="video/*">
+        <span id="file-name">Video</span>
+      </label>
+      <button id="generate" class="generate" disabled>
+        <span class="bar" id="bar"></span>
+        <span class="label" id="generate-label">Generate</span>
+      </button>
+      <p class="error" id="error" hidden></p>
+    </section>
+
+    <section class="pane preview-pane">
+      <video id="preview" controls playsinline hidden></video>
+    </section>
+
+    <section class="pane clips-pane">
+      <nav class="tabs" id="tabs"></nav>
+      <ol class="clips" id="clips"></ol>
+      <form class="editor" id="editor" hidden>
+        <select id="font" aria-label="Font"></select>
+        <div class="editor-row">
+          <input type="number" id="size" min="24" max="240" step="2" aria-label="Size">
+          <input type="color" id="color" aria-label="Color">
+          <button type="submit" id="apply">Apply</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -50,3 +50,33 @@ def test_job_id_cannot_escape_workspace(workspace, bad_id):
     with pytest.raises(HTTPException) as exc:
         main._job_dir(bad_id)
     assert exc.value.status_code == 404
+
+
+def test_lyrics_file_upload_is_saved_in_job_params(tmp_path, monkeypatch):
+    import json
+
+    import config
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(main, "run_pipeline", lambda job_id: None)
+    lyrics = "[Refren]\nToate nopțile, vinul și mesajele\n"
+    resp = TestClient(main.app).post(
+        "/api/jobs",
+        files={"video": ("v.mp4", b"x", "video/mp4"), "lyrics_file": ("song.txt", lyrics.encode("utf-8"), "text/plain")},
+        data={"template": "kinetic_lyrics"},
+    )
+    assert resp.status_code == 200
+    params = json.loads((tmp_path / resp.json()["job_id"] / "job.json").read_text())
+    assert params["lyrics"] == lyrics
+
+
+def test_lyrics_file_in_windows_encoding_is_decoded():
+    import io
+
+    import main
+    from fastapi import UploadFile
+
+    up = UploadFile(file=io.BytesIO("nopţile plătim".encode("cp1250")), filename="old.txt")
+    assert main._read_lyrics_file(up) == "nopţile plătim"  # old files use cedilla ţ/ş

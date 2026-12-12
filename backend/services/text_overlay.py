@@ -68,23 +68,56 @@ BADGE_SIZE = 26
 # --- fonts ----------------------------------------------------------------------
 
 
-_font_cache: dict[tuple[int, int], ImageFont.FreeTypeFont] = {}
+_font_cache: dict[tuple[int, int, str], ImageFont.FreeTypeFont] = {}
 
 
-def _font(size: int, weight: int) -> ImageFont.FreeTypeFont:
-    key = (size, weight)
+def _font(size: int, weight: int, path: str | None = None) -> ImageFont.FreeTypeFont:
+    """The bundled variable font at `weight`, or a user-chosen system font file (`path`)."""
+    key = (size, weight, path or "")
     if key not in _font_cache:
-        if FONT_PATH.is_file():
+        f = None
+        if path:
+            try:
+                f = ImageFont.truetype(path, size)
+            except OSError:
+                log.warning("Font %s could not be loaded; using the bundled font", path)
+        if f is None and FONT_PATH.is_file():
             f = ImageFont.truetype(str(FONT_PATH), size)
             try:
                 f.set_variation_by_axes([weight])
             except Exception:  # static font or no variation support: keep the default weight
                 pass
-        else:  # never crash the demo over a missing font file
+        if f is None:  # never crash the demo over a missing font file
             log.warning("Bundled font missing at %s; using Pillow's default font", FONT_PATH)
             f = ImageFont.load_default(size)
         _font_cache[key] = f
     return _font_cache[key]
+
+
+@dataclass
+class TextStyle:
+    """User text style for one clip ({clip_dir}/text_style.json, written by the app's editor).
+    Empty fields keep the preset's own value."""
+
+    font_path: str = ""
+    size: int = 0
+    color: str = ""  # "#rrggbb"
+
+    def rgb(self) -> tuple[int, int, int] | None:
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", self.color or ""):
+            return tuple(int(self.color[i : i + 2], 16) for i in (1, 3, 5))
+        return None
+
+
+def load_style(job_path: Path) -> TextStyle:
+    path = job_path / "text_style.json"
+    if not path.is_file():
+        return TextStyle()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return TextStyle(str(raw.get("font_path") or ""), int(raw.get("size") or 0), str(raw.get("color") or ""))
+    except (OSError, ValueError, TypeError):
+        return TextStyle()
 
 
 def _text_width(text: str, font: ImageFont.FreeTypeFont) -> float:
@@ -99,6 +132,7 @@ class TimedWord:
     text: str
     start: float  # timeline time
     end: float
+    line: int = -1  # lyric-sheet line occurrence (song map); -1 when unknown
 
 
 @dataclass
@@ -118,15 +152,41 @@ def _norm(word: str) -> str:
     return re.sub(r"[^\w]+", "", word.lower())
 
 
-def _analysis_path(job_path: Path) -> Path | None:
-    """audio_analysis.json of the job; variants render in {job}/variants/{id}/."""
+def _job_file(job_path: Path, name: str) -> Path | None:
+    """A file of the job; variants render in {job}/variants/{id}/."""
     roots = [job_path]
-    if job_path.parent.name == "variants":
+    if job_path.parent.name in ("variants", "clips"):
         roots.append(job_path.parent.parent)
     for root in roots:
-        if (root / "audio_analysis.json").is_file():
-            return root / "audio_analysis.json"
+        if (root / name).is_file():
+            return root / name
     return None
+
+
+def _analysis_path(job_path: Path) -> Path | None:
+    return _job_file(job_path, "audio_analysis.json")
+
+
+def _words_from_song_map(job_path: Path, audio_start: float, audio_end: float) -> list[TimedWord]:
+    """Force-aligned words (song_map.json, song time) inside the timeline's audio window,
+    shifted to timeline time, with the lyric line they belong to."""
+    path = _job_file(job_path, "song_map.json")
+    if path is None:
+        return []
+    try:
+        lines = json.loads(path.read_text(encoding="utf-8")).get("lines") or []
+    except (OSError, ValueError):
+        return []
+    words = []
+    for li, line in enumerate(lines):
+        for w in line.get("words") or []:
+            try:
+                text, s, e = str(w["text"]), float(w["start"]), float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if e > audio_start and s < audio_end:
+                words.append(TimedWord(text, max(0.0, s - audio_start), min(audio_end, e) - audio_start, li))
+    return words
 
 
 def _words_from_analysis(job_path: Path, audio_start: float, audio_end: float) -> list[TimedWord]:
@@ -171,9 +231,13 @@ def kinetic_words(timeline: Timeline, job_path: Path) -> list[TimedWord]:
     Precise words are only used when they agree with timeline.lyrics (the timeline is the source
     of truth; audio_analysis.json may be stale or unaligned)."""
     from_lines = _words_from_lines(timeline.lyrics)
-    precise = _words_from_analysis(job_path, timeline.audio.start, timeline.audio.end)
-    if precise and [_norm(w.text) for w in precise] == [_norm(w.text) for w in from_lines]:
-        return precise
+    target = [_norm(w.text) for w in from_lines]
+    for precise in (
+        _words_from_song_map(job_path, timeline.audio.start, timeline.audio.end),
+        _words_from_analysis(job_path, timeline.audio.start, timeline.audio.end),
+    ):
+        if precise and [_norm(w.text) for w in precise] == target:
+            return precise
     return from_lines
 
 
@@ -181,14 +245,22 @@ def _is_gold(preset: str) -> bool:
     return preset == "gold_center"
 
 
-def lyric_font(preset: str = "cyan_pop") -> ImageFont.FreeTypeFont:
-    return _font(GOLD_SIZE, GOLD_WEIGHT) if _is_gold(preset) else _font(LYRIC_SIZE, LYRIC_WEIGHT)
+def lyric_size(preset: str = "cyan_pop", style: TextStyle | None = None) -> int:
+    if style and style.size:
+        return style.size
+    return GOLD_SIZE if _is_gold(preset) else LYRIC_SIZE
 
 
-def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop") -> list[Block]:
+def lyric_font(preset: str = "cyan_pop", style: TextStyle | None = None) -> ImageFont.FreeTypeFont:
+    weight = GOLD_WEIGHT if _is_gold(preset) else LYRIC_WEIGHT
+    return _font(lyric_size(preset, style), weight, style.font_path if style else None)
+
+
+def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop",
+                  style: TextStyle | None = None) -> list[Block]:
     gold = _is_gold(preset)
-    font = lyric_font(preset)
-    size = GOLD_SIZE if gold else LYRIC_SIZE
+    font = lyric_font(preset, style)
+    size = lyric_size(preset, style)
     line_step = size * (1.2 if gold else LYRIC_LINE_HEIGHT)
     max_chars = GOLD_MAX_CHARS_PER_LINE if gold else MAX_CHARS_PER_LINE
     max_words = 4 if gold else MAX_WORDS_PER_LINE
@@ -199,8 +271,17 @@ def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop"
     # 1. Group words into blocks (new block on a pause or when it would exceed MAX_LINES).
     groups: list[list[list[TimedWord]]] = []  # blocks -> lines -> words
     prev_end = None
+    prev_line = None
     for w in words:
         new_block = not groups or (prev_end is not None and w.start - prev_end > NEW_BLOCK_GAP)
+        if not new_block and w.line >= 0 and prev_line is not None and w.line != prev_line:
+            # A new lyric line: new block if this one already fills 2+ rows, else a new row.
+            if len(groups[-1]) >= 2:
+                new_block = True
+            else:
+                groups[-1].append([w])
+                prev_end, prev_line = w.end, w.line
+                continue
         if not new_block:
             line = groups[-1][-1]
             fits = len(line) < max_words and len(" ".join(x.text for x in line + [w])) <= max_chars
@@ -213,7 +294,7 @@ def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop"
                 line.append(w)
         if new_block:
             groups.append([[w]])
-        prev_end = w.end
+        prev_end, prev_line = w.end, w.line
 
     # 2. Place words: cyan_pop justifies lines (first word left, last word right, even gaps);
     #    gold_center centres each line with normal spacing.
@@ -298,11 +379,12 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
         stale.unlink()
 
     preset = timeline.style_preset or "cyan_pop"
+    style = load_style(job_path)
     gold = _is_gold(preset)
     placed: list[PlacedWord] = []
     word_windows: list[tuple[float, float]] = []  # when each word is on screen
     if _is_kinetic(timeline.template) and timeline.lyrics:
-        for block in layout_blocks(kinetic_words(timeline, job_path), total, preset):
+        for block in layout_blocks(kinetic_words(timeline, job_path), total, preset, style):
             # gold_center shows the whole phrase up front; cyan_pop reveals word by word.
             block_start = block.words[0].word.start
             for pw in block.words:
@@ -337,20 +419,23 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
             hook=bool(hook_window and hook_window[0] <= t < hook_window[1]),
         )
 
-    colours = {"sung": WHITE, "active": GOLD if gold else CYAN, "upcoming": UPCOMING if gold else WHITE}
+    base = style.rgb()
+    sung = (*base, 255) if base else WHITE
+    upcoming = (*base, UPCOMING[3]) if base else UPCOMING
+    colours = {"sung": sung, "active": GOLD if gold else CYAN, "upcoming": upcoming if gold else sung}
 
     pngs: dict[_State, Path] = {}
 
     def png_for(state: _State) -> Path:
         if state not in pngs:
             canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            font = lyric_font(preset)
-            for style in ("upcoming", "sung", "active"):
+            font = lyric_font(preset, style)
+            for word_state in ("upcoming", "sung", "active"):
                 items = [(placed[i].x, placed[i].y, placed[i].word.text, font)
-                         for i, st in state.lyric_words if st == style]
+                         for i, st in state.lyric_words if st == word_state]
                 if items:
-                    _draw_with_shadow(canvas, items, fill=colours[style],
-                                      shadow_alpha=60 if style == "upcoming" else 110)
+                    _draw_with_shadow(canvas, items, fill=colours[word_state],
+                                      shadow_alpha=60 if word_state == "upcoming" else 110)
             if state.hook and hook:
                 _draw_with_shadow(canvas, _hook_items(hook.text, hook.y_pos), stroke=3, shadow_alpha=140)
             if badge:

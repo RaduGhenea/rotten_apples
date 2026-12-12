@@ -17,6 +17,11 @@ numpy>=1.26
 # AI
 google-genai>=1.0
 
+# Lyrics x footage engine (optional: without them the director's kinetic variants are used)
+torch>=2.2  # MMS forced aligner (song_map.py)
+transformers>=4.40
+mlx-vlm>=0.3; sys_platform == "darwin" and platform_machine == "arm64"  # Qwen3-VL shot descriptions
+
 # Export (Dev 4)
 opentimelineio>=0.17
 

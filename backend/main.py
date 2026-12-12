@@ -94,6 +94,10 @@ app.add_middleware(
 )
 app.mount("/static", StaticFiles(directory=config.WORKSPACE_DIR), name="static")
 
+from clips_api import router as clips_router  # noqa: E402 - lyric clips API (desktop app)
+
+app.include_router(clips_router)
+
 
 # --- job state helpers (state lives as JSON files in workspace/{job_id}/) -----
 
@@ -254,6 +258,22 @@ def run_pipeline(job_id: str) -> None:
             audio_source=audio_source,
             job_dir=str(d),
         )
+        lyrics_text = params.get("lyrics") or ""
+        if lyrics_text.strip():
+            # Full lyrics given: the lyrics x footage engine makes the two kinetic variants.
+            try:
+                from services.kinetic_engine_job import kinetic_variants
+
+                engine_specs = kinetic_variants(
+                    job_id=job_id, job_dir=d, audio=audio, shots=shots, lyrics_text=lyrics_text,
+                    audio_source=audio_source, has_master=bool(audio_path),
+                    user_prompt=params.get("artist_prompt", ""),
+                )
+                by_id = {sp.variant_id: sp for sp in engine_specs}
+                specs = [by_id.get(sp.variant_id, sp) for sp in specs]
+            except Exception as exc:  # noqa: BLE001 - keep the director's kinetic variants
+                log.exception("Lyrics engine failed for job %s; using director kinetic variants", job_id)
+                warnings.append(f"Lyrics engine unavailable ({exc}); used the basic lyric edit.")
         for spec in specs:
             if spec.warning and spec.warning not in warnings:
                 warnings.append(spec.warning)
@@ -289,6 +309,23 @@ def run_pipeline(job_id: str) -> None:
 # --- routes -------------------------------------------------------------------
 
 
+MAX_LYRICS_BYTES = 200_000
+
+
+def _read_lyrics_file(upload: UploadFile) -> str:
+    """Decode an uploaded lyrics file. UTF-8 first (with or without BOM), then the Windows
+    Central European code page that older Romanian .txt files often use."""
+    raw = upload.file.read(MAX_LYRICS_BYTES + 1)
+    if len(raw) > MAX_LYRICS_BYTES:
+        raise HTTPException(413, "Lyrics file is too large (max 200 KB).")
+    for encoding in ("utf-8-sig", "cp1250"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise HTTPException(400, "Lyrics file must be plain text (UTF-8).")
+
+
 @app.post("/api/jobs", response_model=JobCreated)
 def create_job(
     background_tasks: BackgroundTasks,
@@ -297,7 +334,10 @@ def create_job(
     template: TemplateName = Form("pov_concert_cut"),
     artist_prompt: str = Form(""),
     lyrics: str = Form(""),  # optional pasted song lyrics, used to time the kinetic lyric reveal
+    lyrics_file: UploadFile | None = File(None),  # or the same as a .txt/.lrc file (wins over `lyrics`)
 ) -> JobCreated:
+    if lyrics_file is not None and lyrics_file.filename:
+        lyrics = _read_lyrics_file(lyrics_file)
     job_id = uuid.uuid4().hex[:12]
     d = config.job_dir(job_id)
     d.mkdir(parents=True)

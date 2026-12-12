@@ -40,7 +40,7 @@ AUDIO_FADE_OUT_SEC = 0.10
 def _search_roots(job_path: Path) -> tuple[Path, ...]:
     """Search `job_path` first, then parent job workspace if rendering inside `variants/{id}/`."""
     roots = [job_path]
-    if job_path.parent.name == "variants":
+    if job_path.parent.name in ("variants", "clips"):
         roots.append(job_path.parent.parent)
     elif job_path.parent.is_dir():
         roots.append(job_path.parent)

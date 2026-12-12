@@ -27,6 +27,34 @@ Vite proxies `/api` and `/static` to the backend, so the frontend needs no extra
 
 Backend tests: `cd backend && pytest` (no Gemini key needed; tests use the fallbacks).
 
+## Desktop app
+
+A small native window for lyric clips: paste lyrics, pick a video, generate. It starts the
+backend itself, so nothing else needs to be running.
+
+```bash
+cd backend && uv pip install -r requirements.txt -r ../desktop/requirements.txt && cd ..
+backend/.venv/bin/python desktop/app.py              # macOS / Linux
+backend\.venv\Scripts\python desktop\app.py          # Windows
+backend/.venv/bin/python desktop/app.py <job_id>     # reopen a finished job's clips
+```
+
+Each video type has its own tab. The editor under the clips changes the selected clip's text
+font (any font installed on the computer), size and colour, and re-renders that clip.
+
+Settings (`.env`): `VISION_PROVIDER=auto|qwen|gemini` picks what describes the shots (`auto`:
+local Qwen3-VL on Apple silicon when at least `QWEN_MIN_FREE_GB` of memory is free, otherwise
+Gemini; Qwen falls back to Gemini, Gemini to the shot tags). `CLIPS_PER_TYPE` sets clips per type.
+
+**Adding a video type:** add a module to `backend/strategies/` defining `STRATEGY`, a subclass
+of `strategies.base.Strategy` with a `score(segment)` and a `recipe` (see `kinetic_lyrics.py`).
+It is found automatically: every song segment gets a score from it in the shared scoring pass
+(`segments.json` in the job folder), and it gets its own clips and tab.
+
+Uses the system web engine via pywebview (WebKit on macOS, WebView2 on Windows, GTK/Qt on
+Linux, which needs `pywebview[gtk]` or `pywebview[qt]`). The UI is `desktop/ui/`; the backend
+endpoints it uses are in `backend/clips_api.py`.
+
 ## How the code is split
 
 Every service starts as a **stub with the final signature** that returns mock data from
@@ -66,12 +94,19 @@ Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by d
 
 **AI models**
 - Google Gemini `gemini-3.5-flash-lite` (via `google-genai`): shot tagging, timeline generation, re-edit
+- Meta MMS forced aligner (`MahmoudAshraf/mms-300m-1130-forced-aligner`, wav2vec2, via
+  `transformers` + `torch`): times every word of the artist's full lyric sheet over the song
+  (`services/song_map.py`), used by the lyrics x footage engine when lyrics are provided
+- Qwen3-VL-4B-Instruct (4-bit MLX, `mlx-community/Qwen3-VL-4B-Instruct-4bit`, via `mlx-vlm`):
+  runs locally and describes every shot (subject, visible singing, shot size, mood, lighting)
+  for the engine's planner (`services/footage_map.py`)
 - OpenAI Whisper via `faster-whisper` (`base` by default, `WHISPER_MODEL`): lyric word timestamps;
   pasted lyrics are aligned to its timings (`services/lyrics_align.py`)
 
 **Open-source libraries**
 - Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect,
-  OpenCV, librosa, soundfile, NumPy, Pillow, faster-whisper, OpenTimelineIO, pytest
+  OpenCV, librosa, soundfile, NumPy, Pillow, faster-whisper, OpenTimelineIO, pytest,
+  torch, transformers, mlx-vlm
 - Media: FFmpeg
 - Frontend: React, Vite, TypeScript, Tailwind CSS
 - Font: Roboto Condensed (SIL Open Font License, `backend/assets/fonts/`), used for burned-in text
