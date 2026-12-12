@@ -1,3 +1,4 @@
+import { styleName } from "../api/styles";
 import type { ShotsResult, Timeline } from "../api/types";
 
 function formatTime(seconds: number) {
@@ -19,46 +20,27 @@ export default function DetailsPanel({
     ? Math.max(...shots.shots.map((shot) => shot.composite_score)) * 100
     : null;
   const details = [
+    { label: "Style", value: timeline ? styleName(timeline.style_preset ?? "pov_front_row") : "—" },
+    { label: "Clips", value: timeline ? String(timeline.clips.length) : "—" },
     { label: "Duration", value: duration === null ? "—" : formatTime(duration) },
-    { label: "Cuts", value: timeline ? String(timeline.clips.length) : "—" },
-    { label: "Peak", value: peakScore === null ? "—" : peakScore.toFixed(1) },
+    { label: "Peak score", value: peakScore === null ? "—" : peakScore.toFixed(1) },
     { label: "Format", value: timeline?.aspect_ratio ?? "9:16" },
-  ];
-  const flags = [
-    {
-      label: "Burn-in captions",
-      checked: Boolean(timeline && (timeline.overlay_hook?.text || timeline.lyrics.length)),
-    },
-    {
-      label: "Export vision tags",
-      checked: Boolean(shots?.shots.some((shot) => shot.tags.length > 0)),
-    },
-    { label: "Sync master audio", checked: masterAudioSelected },
+    { label: "Audio", value: masterAudioSelected ? "Master" : "Source" },
   ];
 
   return (
     <section className="panel details-panel" aria-labelledby="details-title">
-      <header className="panel-titlebar">
-        <h2 id="details-title">DETAILS</h2>
+      <header className="panel-heading">
+        <h2 id="details-title">Project summary</h2>
       </header>
-      <div className="details-body">
-        <dl className="detail-metrics">
-          {details.map((detail) => (
-            <div className="detail-metric" key={detail.label}>
-              <dt>{detail.label}</dt>
-              <dd>{detail.value}</dd>
-            </div>
-          ))}
-        </dl>
-        <div className="detail-flags" aria-label="Render features">
-          {flags.map((flag) => (
-            <label className="detail-flag" key={flag.label}>
-              <input type="checkbox" checked={flag.checked} disabled readOnly />
-              <span>{flag.label}</span>
-            </label>
-          ))}
-        </div>
-      </div>
+      <dl className="summary-list">
+        {details.map((detail) => (
+          <div className="summary-line" key={detail.label}>
+            <dt>{detail.label}</dt>
+            <dd>{detail.value}</dd>
+          </div>
+        ))}
+      </dl>
     </section>
   );
 }

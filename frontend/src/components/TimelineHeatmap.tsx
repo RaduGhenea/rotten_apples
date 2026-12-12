@@ -42,7 +42,7 @@ export default function TimelineHeatmap({
   return (
     <section className="panel timeline-panel" aria-labelledby="timeline-title">
       <header className="panel-titlebar timeline-titlebar">
-        <h2 id="timeline-title">TIMELINE</h2>
+        <h2 id="timeline-title">Source timeline</h2>
         <span>{shots ? `${shotList.length} shots` : "Waiting for analysis"}</span>
       </header>
 
@@ -85,7 +85,7 @@ export default function TimelineHeatmap({
               />
             );
           })}
-          {orderedClips.map((clip: Clip, index) => {
+          {orderedClips.map((clip: Clip) => {
             const left = clip.in_sec / sourceDuration * 100;
             const width = Math.max((clip.out_sec - clip.in_sec) / sourceDuration * 100, 1.2);
             const active = clip.clip_id === activeClipId;
@@ -95,26 +95,10 @@ export default function TimelineHeatmap({
                 key={clip.clip_id}
                 type="button"
                 style={{ left: `${left}%`, width: `${width}%` }}
-                aria-label={`Cut ${index + 1}, ${formatTime(clip.in_sec)} to ${formatTime(clip.out_sec)}`}
+                aria-label={`Clip from ${formatTime(clip.in_sec)} to ${formatTime(clip.out_sec)}`}
                 aria-pressed={active}
                 onClick={() => onSelectClip(clip.clip_id)}
               />
-            );
-          })}
-        </div>
-
-        <div className="timeline-cut-labels" aria-hidden="true">
-          {orderedClips.map((clip, index) => {
-            const left = clip.in_sec / sourceDuration * 100;
-            const width = Math.max((clip.out_sec - clip.in_sec) / sourceDuration * 100, 1.2);
-            return (
-              <span
-                className={clip.clip_id === activeClipId ? "is-active" : ""}
-                key={clip.clip_id}
-                style={{ left: `${left + width / 2}%` }}
-              >
-                CUT {index + 1}
-              </span>
             );
           })}
         </div>
