@@ -12,12 +12,14 @@ export default function VideoPreview({
   timeline,
   activeClip,
   outputName,
+  clipLabel,
 }: {
   videoUrl: string | null;
   version: number;
   timeline: Timeline | null;
   activeClip: Clip | null;
   outputName: string;
+  clipLabel?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const src = videoUrl
@@ -64,7 +66,7 @@ export default function VideoPreview({
       </div>
       {timeline && (
         <div className="preview-meta">
-          <span>{activeClip?.shot_id ?? "Full edit"}</span>
+          <span>{clipLabel || activeClip?.shot_id || "Full edit"}</span>
           <span>{formatTime(timeline.audio.end - timeline.audio.start)} / {timeline.aspect_ratio}</span>
         </div>
       )}
