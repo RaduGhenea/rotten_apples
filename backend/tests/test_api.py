@@ -1,16 +1,40 @@
 import io
 import shutil
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import config
+import fixtures
 import main
+from schemas import RawShot, VideoMeta
+from services import audio_analyzer, gemini_ranker, ingest, renderer, visual_segmenter
 
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")
+    # Mock heavy media stages so API contract tests run fast without committing video files.
+    monkeypatch.setattr(
+        ingest,
+        "create_proxies",
+        lambda *_a, **_k: VideoMeta(width=1920, height=1080, fps=30.0, duration=120.0),
+    )
+    monkeypatch.setattr(audio_analyzer, "analyze_audio", lambda *_a, **_k: fixtures.load_audio_analysis())
+    monkeypatch.setattr(
+        visual_segmenter,
+        "segment_video",
+        lambda *_a, **_k: [RawShot.model_validate(s.model_dump()) for s in fixtures.load_shots().shots],
+    )
+    monkeypatch.setattr(gemini_ranker, "rank_shots", lambda *_a, **_k: fixtures.load_shots())
+
+    def _fake_render(_timeline, job_dir: str) -> str:
+        out = Path(job_dir) / "output.mp4"
+        out.write_bytes(b"")
+        return str(out)
+
+    monkeypatch.setattr(renderer, "render_timeline", _fake_render)
     return TestClient(main.app)
 
 
