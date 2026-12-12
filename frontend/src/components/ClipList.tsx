@@ -33,7 +33,7 @@ export default function ClipList({
         <p className="empty-inline">Clips appear here after the first render.</p>
       ) : (
         <ol className="clip-list">
-          {orderedClips.map((clip, index) => {
+          {orderedClips.map((clip) => {
             const shot = shotsById.get(clip.shot_id);
             const active = clip.clip_id === activeClipId;
             const tags = clip.tags.length ? clip.tags : shot?.tags ?? [];
@@ -44,22 +44,15 @@ export default function ClipList({
                   type="button"
                   aria-pressed={active}
                   onClick={() => onSelect(clip.clip_id)}
-                  title={`${clip.shot_id}: ${tags.map(formatTag).join(", ") || "No visual tags"}`}
+                  aria-label={`${active ? "Selected moment" : "Select moment"}, ${formatTime(clip.timeline_start)} to ${formatTime(clip.timeline_end)}`}
                 >
-                  <span className="clip-row-name">Cut {index + 1}</span>
+                  <span className="clip-row-name">
+                    {tags.length ? tags.slice(0, 2).map(formatTag).join(" · ") : "Source moment"}
+                  </span>
                   <span className="clip-row-time">
                     {formatTime(clip.timeline_start)} – {formatTime(clip.timeline_end)}
                   </span>
-                  <span className="clip-row-description">
-                    {tags.length ? tags.slice(0, 3).map(formatTag).join(", ") : clip.shot_id}
-                  </span>
-                  <span className="clip-row-tags">
-                    [{tags.length ? tags.join(", ") : "no_tags"}]
-                  </span>
-                  <span className="clip-row-score">
-                    Score: {shot ? Math.round(shot.composite_score * 100) : "—"}
-                  </span>
-                  {active && <span className="clip-row-active">Selected / Active</span>}
+                  {active && <span className="clip-row-active">Selected</span>}
                 </button>
               </li>
             );

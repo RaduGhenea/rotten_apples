@@ -5,6 +5,7 @@ import type { JobResult, JobStatus, StylePreset } from "./api/types";
 import ClipList from "./components/ClipList";
 import DetailsPanel from "./components/DetailsPanel";
 import ExportModal from "./components/ExportModal";
+import GeneratedVideoGallery from "./components/GeneratedVideoGallery";
 import PipelineProgress from "./components/PipelineProgress";
 import PromptEditor from "./components/PromptEditor";
 import TimelineHeatmap from "./components/TimelineHeatmap";
@@ -14,6 +15,7 @@ import VideoPreview from "./components/VideoPreview";
 interface ClipJobState {
   jobId: string;
   stylePreset: StylePreset;
+  resultVersion: number;
   status: JobStatus | null;
   result: JobResult | null;
   connectionError: string | null;
@@ -28,9 +30,7 @@ function isTerminal(status: JobStatus | null) {
 export default function App() {
   const [jobs, setJobs] = useState<ClipJobState[]>([]);
   const [jobIds, setJobIds] = useState<string[]>([]);
-  const [batchId, setBatchId] = useState<string | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [version, setVersion] = useState(0);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [masterAudioApplied, setMasterAudioApplied] = useState(false);
@@ -44,13 +44,13 @@ export default function App() {
     updateJob(id, (entry) => ({
       ...entry,
       result: nextResult,
+      resultVersion: entry.resultVersion + 1,
       status: { stage: "done", progress: 100, error: null },
       connectionError: null,
       resultError: null,
       loadingResult: false,
     }));
     loadedResults.current.add(id);
-    setVersion((current) => current + 1);
   }, [updateJob]);
 
   useEffect(() => {
@@ -144,7 +144,6 @@ export default function App() {
     loadedResults.current = new Set();
     setJobs([]);
     setJobIds([]);
-    setBatchId(null);
     setActiveJobId(null);
     setActiveClipId(null);
     setSelectedShotId(null);
@@ -155,6 +154,7 @@ export default function App() {
     const entries = batch.jobIds.map((id, index): ClipJobState => ({
       jobId: id,
       stylePreset: batch.selectedStyles[index % batch.selectedStyles.length] ?? "pov_front_row",
+      resultVersion: 0,
       status: null,
       result: null,
       connectionError: null,
@@ -164,7 +164,6 @@ export default function App() {
     loadedResults.current = new Set();
     setJobs(entries);
     setJobIds(batch.jobIds);
-    setBatchId(batch.batchId);
     setActiveJobId(batch.jobIds[0] ?? null);
     setActiveClipId(null);
     setSelectedShotId(null);
@@ -200,6 +199,7 @@ export default function App() {
 
   const activeJob = jobs.find((entry) => entry.jobId === activeJobId) ?? null;
   const activeResult = activeJob?.result ?? null;
+  const activeResultVersion = activeJob?.resultVersion ?? 0;
   const activeStatus = activeJob?.status ?? null;
   const activeClip = activeResult?.timeline.clips.find((clip) => clip.clip_id === activeClipId) ?? null;
   const pipelineProgress = activeStatus?.stage === "done" ? 100 : activeStatus?.progress ?? 0;
@@ -213,39 +213,45 @@ export default function App() {
   const outputName = activeResult?.video_url.split("/").pop()?.split("?")[0] ?? "output.mp4";
   const isBusy = jobs.some((entry) => !isTerminal(entry.status));
   const activeStyle = activeResult?.timeline.style_preset ?? activeJob?.stylePreset ?? "pov_front_row";
+  const readyCount = jobs.filter((entry) => entry.result).length;
+  const sessionLabel = jobs.length > 1
+    ? `${readyCount} of ${jobs.length} ready`
+    : activeStatus
+      ? pipelineLabel
+      : "Ready";
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a className="wordmark" href="#top" id="top">AfterGlow</a>
-        <div className="header-actions">
-          <label className="header-button" htmlFor="video-upload">
-            <span aria-hidden="true">↑</span> Upload
-            <span className="button-caret" aria-hidden="true">⌄</span>
-          </label>
+        <a className="brand" href="#top" id="top" aria-label="AfterGlow home">
+          <span className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <path d="M3 9v6M7 5v14M11 8v8M15 3v18M19 7v10M22 10v4" />
+            </svg>
+          </span>
+          <span className="brand-name">AfterGlow</span>
+        </a>
+        <div className="top-actions">
+          <span className={`status-pill${activeStatus?.stage === "error" ? " is-error" : ""}`}>
+            {sessionLabel}
+          </span>
           <ExportModal jobId={activeJobId ?? ""} ready={Boolean(activeResult)} />
-        </div>
-        <div className="header-spacer" />
-        <div className="runtime-readout" aria-label="Session status">
-          <span>GPU: N/A <i /> Audio: {masterAudioApplied ? "Master" : "Source"}</span>
-          <span>Pipeline: {jobs.length > 1 ? `${jobs.filter((entry) => entry.result).length}/${jobs.length} clips ready` : pipelineLabel}</span>
-        </div>
-        <div className="studio-identity">
-          <strong>Studio</strong>
-          <span>Hackstage Clipper</span>
         </div>
       </header>
 
-      <main className="studio-dashboard">
-        <div className="dashboard-grid">
-          <section className="panel presets-panel" aria-labelledby="presets-title">
-            <header className="panel-titlebar">
-              <h2 id="presets-title">PRESETS</h2>
+      <main className="workspace">
+        <aside className="left-col" aria-label="Edit settings">
+          <section className="panel settings-panel" aria-labelledby="settings-title">
+            <header className="panel-heading">
+              <h2 id="settings-title">Video settings</h2>
             </header>
             <UploadPanel
               onCreated={handleBatchCreated}
               busy={isBusy}
             />
+          </section>
+
+          <section className="panel progress-panel">
             <PipelineProgress
               status={activeStatus}
               connectionError={activeJob?.connectionError ?? null}
@@ -256,68 +262,27 @@ export default function App() {
             />
           </section>
 
-          <section className="panel preview-workspace" aria-label="Edit preview and clips">
-            {jobs.length > 0 && (
-              <div className="clip-gallery">
-                <div className="clip-gallery-heading">
-                  <h2>GENERATED CLIPS</h2>
-                  <span>{jobs.filter((entry) => entry.result).length}/{jobs.length} ready</span>
-                </div>
-                <div className="clip-gallery-tabs" aria-label={`Batch ${batchId ?? ""}`}>
-                  {jobs.map((entry, index) => {
-                    const style = entry.result?.timeline.style_preset ?? entry.stylePreset;
-                    const progress = entry.status?.stage === "done"
-                      ? 100
-                      : entry.status?.stage === "error"
-                        ? 0
-                        : Math.max(0, Math.min(100, entry.status?.progress ?? 0));
-                    const tabLabel = entry.result?.timeline.label?.trim()
-                      || `Clip ${index + 1} · ${styleName(style)}`;
-                    const stateLabel = entry.status?.stage === "error"
-                      ? "Failed"
-                      : entry.result
-                        ? "Ready"
-                        : entry.resultError
-                          ? "Result unavailable"
-                          : entry.connectionError
-                            ? "Reconnecting"
-                            : entry.status
-                              ? `${progress}% · ${entry.status.stage}`
-                              : "Queued";
-                    return (
-                      <button
-                        className={`clip-gallery-tab${entry.jobId === activeJobId ? " is-active" : ""}${entry.status?.stage === "error" ? " has-error" : ""}`}
-                        key={entry.jobId}
-                        type="button"
-                        aria-pressed={entry.jobId === activeJobId}
-                        onClick={() => setActiveJobId(entry.jobId)}
-                      >
-                        <span className="clip-gallery-tab-title">{tabLabel}</span>
-                        <span className="clip-gallery-progress" aria-hidden="true">
-                          <span style={{ width: `${progress}%` }} />
-                        </span>
-                        <span className="clip-gallery-tab-state">{stateLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+          <DetailsPanel
+            timeline={activeResult?.timeline ?? null}
+            shots={activeResult?.shots ?? null}
+            masterAudioSelected={masterAudioApplied}
+          />
+        </aside>
+
+        <div className="right-col">
+          <section className="panel preview-panel" aria-label="Video preview">
+            <header className="preview-heading">
+              <h2>Preview</h2>
+            </header>
             <VideoPreview
               videoUrl={activeResult?.video_url ?? null}
-              version={version}
+              version={activeResultVersion}
               timeline={activeResult?.timeline ?? null}
               activeClip={activeClip}
               outputName={outputName}
               clipLabel={activeResult?.timeline.label || `Clip ${Math.max(1, jobs.findIndex((entry) => entry.jobId === activeJobId) + 1)} · ${styleName(activeStyle)}`}
             />
           </section>
-
-          <DetailsPanel
-            timeline={activeResult?.timeline ?? null}
-            shots={activeResult?.shots ?? null}
-            masterAudioSelected={masterAudioApplied}
-          />
 
           <section className="panel edit-controls-panel" aria-label="Refine and clips">
             {activeResult ? (
@@ -334,25 +299,25 @@ export default function App() {
                 />
               </>
             ) : (
-              <div className="edit-controls-placeholder">
-                <h2>REFINE</h2>
-                <p>Refine options appear after the first render.</p>
-                <h2>CLIPS</h2>
-                <p>Selected clips will appear here.</p>
-              </div>
+              <p className="empty-note">Refine and clip controls appear after the first render.</p>
             )}
           </section>
-
+          <TimelineHeatmap
+            shots={activeResult?.shots ?? null}
+            timeline={activeResult?.timeline ?? null}
+            selectedShotId={selectedShotId}
+            activeClipId={activeClipId}
+            onSelectShot={selectShot}
+            onSelectClip={selectClip}
+          />
         </div>
-
-        <TimelineHeatmap
-          shots={activeResult?.shots ?? null}
-          timeline={activeResult?.timeline ?? null}
-          selectedShotId={selectedShotId}
-          activeClipId={activeClipId}
-          onSelectShot={selectShot}
-          onSelectClip={selectClip}
-        />
+        <aside className="generated-col" aria-label="Generated videos">
+          <GeneratedVideoGallery
+            jobs={jobs}
+            activeJobId={activeJobId}
+            onSelect={setActiveJobId}
+          />
+        </aside>
       </main>
     </div>
   );

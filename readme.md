@@ -1,31 +1,101 @@
-# HACKSTAGE 2026 — Automated Artist UGC & Concert Clipper
+# AfterGlow — HACKSTAGE 2026 Concert Clipper
 
-Turns raw concert footage + a master audio track into 9:16 social-ready clips, with a prompt-based
-re-edit loop and FCPXML / JSON export for NLE fallback. Full spec:
+**Turn live-performance footage into social-ready edits, without starting from scratch.**
+
+For the detailed engineering plan, see
 [`hackstage_2026_implementation_plan.md`](hackstage_2026_implementation_plan.md).
 
-## Quick start
+## What the project does
 
-Requirements: Python 3.11 (or 3.12), Node 20+, `ffmpeg` on `PATH`, a Gemini API key.
+AfterGlow is an AI-assisted editing tool for artists, managers, and social-media teams. Give it
+concert footage and, optionally, a separate master audio track. It finds promising moments,
+assembles vertical clip drafts, and gives a human editor a place to review, refine, and export them.
+
+The goal is to make the first edit faster—not to replace the editor or automatically publish
+anything. People remain in control of which cut to use and what to change.
+
+## How it works
+
+1. **Add footage.** Upload a concert video and optionally a cleaner master audio track. Add a short
+   direction such as “focus on the crowd and stage lights.”
+2. **Find useful moments.** The system makes a smaller working copy of the video, detects shots,
+   and filters out many blurry, dark, or low-motion frames.
+3. **Understand the music and visuals.** Audio analysis finds beats and a high-energy section.
+   Gemini can label selected still frames with tags such as “crowd,” “artist close-up,” and
+   “stage lights.”
+4. **Create edit drafts.** The editing director combines strong shots with the music and creates
+   five concepts: two beat-cut edits, two lyric-focused edits, and one continuous long-take edit.
+5. **Review and export.** Preview the primary result, inspect selected shots, request a change in
+   plain language, and export a ready-to-post video or an edit timeline for another editor.
+
+The standard video output is vertical **9:16 (1080 × 1920)**. A subtle “AI-Assisted Edit” visual
+badge and metadata are enabled by default.
+
+## What the team can use
+
+- **MP4:** a vertical clip ready for review or social posting.
+- **FCPXML:** an editable timeline for Final Cut Pro and compatible NLE workflows, including
+  DaVinci Resolve and Premiere Pro.
+- **Timeline JSON:** a portable edit recipe for custom tools and future integrations.
+- **Prompt re-editing:** ask for a change such as faster cuts or a different caption; the system
+  updates the edit without repeating the video analysis.
+
+The backend creates five edit variants for each job and exposes them in its result. The current
+dashboard focuses on the primary result rather than offering a dedicated variant selector.
+
+## Current prototype notes
+
+- The implemented backend upload flow is `POST /api/jobs`; each request starts one job.
+- The frontend also contains multi-clip and additional style-preset controls that call
+  `POST /api/batches`; that backend endpoint is not yet implemented. For a reliable end-to-end
+  run, use the single-job POV Concert Cut or Kinetic Lyrics path.
+- Gemini is optional for local testing. Without a Gemini key, deterministic fallbacks can still
+  produce an edit, but AI visual tags and creative selections will be limited.
+- This is a prototype. Review captions, shot choices, and exports before using them publicly.
+
+## Run locally
+
+### Requirements
+
+- Python 3.11 or 3.12 recommended
+- Node.js 20+
+- `ffmpeg` and `ffprobe` available on `PATH`
+- A Gemini API key for the full AI-assisted experience (optional for fallback testing)
+
+### Backend
+
+From the repository root:
 
 ```bash
-cp .env.example .env            # add GEMINI_API_KEY
+cp .env.example .env
+```
 
-# Backend (http://localhost:8000, docs at /docs)
+Add your `GEMINI_API_KEY` to `.env` to enable Gemini features. Then start the backend:
+
+```bash
 cd backend
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 uvicorn main:app --reload --port 8000
+```
 
-# Frontend (http://localhost:5173), in a second terminal
+The API and interactive API docs are available at `http://localhost:8000` and
+`http://localhost:8000/docs`.
+
+### Frontend
+
+In a second terminal, from the repository root:
+
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Vite proxies `/api` and `/static` to the backend, so the frontend needs no extra config.
+Open `http://localhost:5173`. Vite proxies `/api` and `/static` requests to the backend.
 
-Backend tests: `cd backend && pytest` (no Gemini key needed; tests use the fallbacks).
+### If OpenTimelineIO fails to install
 
 ## Desktop app
 
@@ -57,40 +127,60 @@ endpoints it uses are in `backend/clips_api.py`.
 
 ## How the code is split
 
-Every service starts as a **stub with the final signature** that returns mock data from
-`backend/fixtures/`. So the whole pipeline (upload → status → result → re-edit → export) runs
-end to end from the first hour. Each dev replaces only their own stubs.
+```bash
+cd backend
+grep -v '^opentimelineio' requirements.txt > /tmp/afterglow-requirements.txt
+python -m pip install -r /tmp/afterglow-requirements.txt
+```
 
-| Dev | Owns | Contract |
+This workaround does not edit the repository’s `requirements.txt`.
+
+## Data and privacy
+
+- Job files are kept locally in `workspace/{job_id}/`; this folder is Git-ignored.
+- Video and audio analysis runs locally. When Gemini is enabled, selected still-frame contact
+  sheets—not the raw video—are sent to Google for visual tagging. The director receives shot
+  metadata rather than video.
+- Whisper lyric transcription runs locally through `faster-whisper`. Its model files may be
+  downloaded the first time lyric transcription is used.
+- No training dataset is bundled. Demo footage is supplied separately; confirm its source and
+  usage rights before sharing a public demo.
+
+## Developer reference
+
+### Project layout and ownership
+
+| Dev | Main files | Responsibility |
 | --- | --- | --- |
-| 1 | `backend/services/ingest.py`, `audio_analyzer.py` | `VideoMeta`, `AudioAnalysis` → `audio_analysis.json` |
-| 2 | `backend/services/visual_segmenter.py`, `gemini_ranker.py` | `RawShot`, `ShotsResult` → `shots.json` |
-| 3 | `backend/schemas.py`, `config.py`, `main.py`, `services/director.py` | `Timeline` → `timeline.json`, API |
-| 4 | `backend/services/renderer.py`, `exporters.py` | `output.mp4`, `export.fcpxml`, `export.json` |
-| 5 | `frontend/**` | `frontend/src/api/types.ts` mirrors `schemas.py` |
+| 1 | `backend/services/ingest.py`, `audio_analyzer.py` | Proxy/audio preparation, beats, energy window, optional lyric timestamps |
+| 2 | `backend/services/visual_segmenter.py`, `gemini_ranker.py` | Shot detection, image quality, visual tags and shot ranking |
+| 3 | `backend/schemas.py`, `config.py`, `main.py`, `services/director.py` | Data contracts, API, job orchestration and edit decisions |
+| 4 | `backend/services/renderer.py`, `exporters.py` | MP4 rendering, FCPXML and JSON export |
+| 5 | `frontend/**` | Upload, progress, preview, timeline, re-edit and export interface |
 
-**`backend/schemas.py` is locked.** Change it only with team agreement, and update
-`frontend/src/api/types.ts` and `backend/fixtures/*.json` in the same commit.
+`backend/schemas.py` is a shared contract. Coordinate with the team before changing it, and update
+`frontend/src/api/types.ts` and fixtures together.
 
-Runtime artifacts go to `workspace/{job_id}/` (git-ignored): `source.mp4`, `proxy.mp4`,
-`audio.wav`, `audio_analysis.json`, `shots.json`, `timeline.json`, `output.mp4`, `export.fcpxml`,
-plus `job.json` (upload params) and `status.json` (pipeline stage).
+### Runtime files
+
+Each job is stored under `workspace/{job_id}/`. Typical files include the original upload,
+`proxy.mp4`, `audio.wav`, `audio_analysis.json`, `shots.json`, timelines, rendered videos, and
+exports. Generated files are local runtime data, not source files to commit.
 
 ### API
 
-| Method | Path | Notes |
+| Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/api/jobs` | multipart: `video`, optional `audio`, `template`, `artist_prompt` |
-| GET | `/api/jobs/{id}/status` | `{stage, progress, error}` |
-| GET | `/api/jobs/{id}/result` | `{timeline, shots, video_url}` |
-| POST | `/api/jobs/{id}/reedit` | `{"prompt": "..."}` → same shape as result |
-| GET | `/api/jobs/{id}/export/{fcpxml\|json\|mp4}` | file download |
-| GET | `/api/health` | sanity check, also reports whether the Gemini key is set |
+| `POST` | `/api/jobs` | Upload a video, optional audio, template, and artist prompt |
+| `GET` | `/api/jobs/{job_id}/status` | Check processing stage and progress |
+| `GET` | `/api/jobs/{job_id}/result` | Get the primary edit, shot analysis, and variants |
+| `POST` | `/api/jobs/{job_id}/reedit` | Re-edit with `{"prompt":"..."}`; optional `variant_id` targets a variant |
+| `GET` | `/api/jobs/{job_id}/export/{mp4\|fcpxml\|json}` | Download an export; optional `variant_id` query parameter |
+| `GET` | `/api/health` | Check backend health and whether a Gemini key is configured |
 
-## AI Disclosure (EU AI Act Art. 5.2)
+### Tests
 
-Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by default,
-`ai_disclosure_badge` in `timeline.json`).
+From the `backend/` directory, with the virtual environment active:
 
 **AI models**
 - Google Gemini `gemini-3.5-flash-lite` (via `google-genai`): shot tagging, timeline generation, re-edit
@@ -111,7 +201,28 @@ Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by d
 - Frontend: React, Vite, TypeScript, Tailwind CSS
 - Font: Roboto Condensed (SIL Open Font License, `backend/assets/fonts/`), used for burned-in text
 
-**Datasets**
-- TODO: list any test footage / audio used and its license.
+## AI and open-source disclosure (EU AI Act Art. 5.2)
 
-> Keep this section current: anyone who adds a dependency or model adds it here.
+Rendered videos include a subtle “AI-Assisted Edit” badge and metadata by default, supporting
+disclosure under EU AI Act Art. 9.2.
+
+### AI models
+
+- **Google Gemini `gemini-3.5-flash-lite`** (via `google-genai`, configurable with `GEMINI_MODEL`):
+  visual tagging from contact sheets, creative edit decisions, and prompt-based re-editing.
+- **Whisper `tiny`** via `faster-whisper`: local word-level lyric timestamps for the selected
+  audio window.
+
+### Open-source software
+
+- Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect, OpenCV,
+  librosa, soundfile, NumPy, Pillow, faster-whisper, google-genai, pytest.
+- Export dependency: OpenTimelineIO is listed in `requirements.txt`, but the current FCPXML exporter
+  does not import it and uses Python’s built-in XML library instead.
+- Media: FFmpeg.
+- Frontend: React, Vite, TypeScript, Tailwind CSS.
+
+### Data
+
+The repository does not include a training dataset. Any separately supplied test or demo footage
+must be documented with its source and usage rights before public distribution.
