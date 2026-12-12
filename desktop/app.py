@@ -11,6 +11,7 @@ Optional: pass a job id (desktop/app.py <job_id>) to reopen the clips of a finis
 
 from __future__ import annotations
 
+import logging
 import socket
 import sys
 import threading
@@ -27,6 +28,10 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 import main  # noqa: E402  (the backend app)
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
+
+logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+# Print the scoring pass table (every song segment and its score per video type) after each run.
+logging.getLogger("clipper.kinetic_engine").setLevel(logging.INFO)
 
 
 def _free_port() -> int:

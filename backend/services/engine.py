@@ -194,10 +194,54 @@ class ShotPlan(BaseModel):
     description: str = ""
 
 
-def _ask(prompt: str, schema: type[BaseModel], timeout_ms: int) -> BaseModel:
-    from services.director import _ask_gemini  # shared Gemini client, retries + thinking off
+def planner_chain() -> list[str]:
+    """Planner providers to try, in order (config.PLANNER_PROVIDER): the preferred one first,
+    the other as fallback; Qwen only when it can run here, Gemini only with an API key."""
+    import config
+    from services import footage_map
 
-    return _ask_gemini(prompt, schema, timeout_ms)
+    qwen = ["qwen"] if footage_map.qwen_can_run()[0] else []
+    gemini = ["gemini"] if config.GEMINI_API_KEY else []
+    return gemini + qwen if config.PLANNER_PROVIDER == "gemini" else qwen + gemini
+
+
+def _json_object(text: str) -> str:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("no JSON object in the answer")
+    return text[start : end + 1]
+
+
+def _ask_qwen(prompt: str, schema: type[BaseModel]) -> BaseModel:
+    """The same planning prompt answered by the local Qwen model (JSON checked against the
+    schema, one retry)."""
+    from services import footage_map
+
+    full = (prompt + "\n\nAnswer with one JSON object only, no other text, matching this JSON schema:\n"
+            + json.dumps(schema.model_json_schema()))
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            return schema.model_validate_json(_json_object(footage_map.qwen_generate(full, max_tokens=700)))
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    raise RuntimeError(f"Qwen planner failed: {last}")
+
+
+def _ask(prompt: str, schema: type[BaseModel], timeout_ms: int) -> tuple[BaseModel, str]:
+    """Ask the planner providers in order; returns (answer, provider). Raises if all fail."""
+    errors = []
+    for provider in planner_chain():
+        try:
+            if provider == "qwen":
+                return _ask_qwen(prompt, schema), "qwen"
+            from services.director import _ask_gemini  # shared Gemini client, retries + thinking off
+
+            return _ask_gemini(prompt, schema, timeout_ms), "gemini"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Planner %s failed: %s", provider, exc)
+            errors.append(f"{provider}: {exc}")
+    raise RuntimeError("; ".join(errors) or "no planner available (no Qwen, no GEMINI_API_KEY)")
 
 
 def _span_prompt(spans: list[Span], recipe: str, user_prompt: str) -> str:
@@ -241,6 +285,8 @@ def _montage_pool(shots: list[Shot], footage: dict[str, ShotInfo], quality: dict
     for s in shots:
         info = footage.get(s.shot_id)
         if info is None or info.lip_sync or "unusable" in s.tags or s.end - s.start < min_len:
+            continue
+        if info.source == "tags" and not s.tags:  # never looked at: could be a singing close-up
             continue
         if not moment_picker.has_clean_window(s, quality.get(s.shot_id, []), min_len):
             continue
@@ -373,7 +419,7 @@ def _fallback_description(span: Span) -> str:
 class EnginePlan:
     span_id: int
     span_reason: str
-    span_source: str  # "llm" or "fallback"
+    span_source: str  # "qwen", "gemini" or "fallback"
     picks: list[str]
     shots_reason: str
     shots_source: str
@@ -397,9 +443,9 @@ def plan_clip(*, strategy, ranked: list[Span], song: SongMap, shots_result: Shot
     shots = list(shots_result.shots)
 
     try:
-        pick = _ask(_span_prompt(spans, recipe, user_prompt), SpanPick, SPAN_TIMEOUT_MS)
+        pick, span_src = _ask(_span_prompt(spans, recipe, user_prompt), SpanPick, SPAN_TIMEOUT_MS)
         span = next(sp for sp in spans if sp.span_id == pick.span_id)
-        span_reason, span_src = pick.reason, "llm"
+        span_reason = pick.reason
     except Exception as exc:  # noqa: BLE001
         log.warning("Span planner fell back to the best-scored span: %s", exc)
         span, span_reason, span_src = spans[0], "highest score (chorus share, energy, confidence)", "fallback"
@@ -407,8 +453,8 @@ def plan_clip(*, strategy, ranked: list[Span], song: SongMap, shots_result: Shot
     slots = build_slots(span, song, shots, footage, quality, offset, video_dur)
     montage = _montage_pool(shots, footage, quality, max(sl.end - sl.start for sl in slots))
     try:
-        plan = _ask(_shots_prompt(slots, montage, recipe, user_prompt), ShotPlan, SHOTS_TIMEOUT_MS)
-        raw_picks, shots_reason, shots_src = plan.picks, plan.reason, "llm"
+        plan, shots_src = _ask(_shots_prompt(slots, montage, recipe, user_prompt), ShotPlan, SHOTS_TIMEOUT_MS)
+        raw_picks, shots_reason = plan.picks, plan.reason
         description = plan.description.strip() or _fallback_description(span)
     except Exception as exc:  # noqa: BLE001
         log.warning("Shot planner fell back to the rule-based plan: %s", exc)

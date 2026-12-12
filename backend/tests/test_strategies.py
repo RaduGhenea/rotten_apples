@@ -85,3 +85,38 @@ def test_text_style_overrides_size_and_colour(tmp_path):
     assert style.rgb() == (255, 0, 0)
     assert text_overlay.lyric_size("cyan_pop", style) == 60
     assert text_overlay.lyric_size("cyan_pop", text_overlay.TextStyle()) == text_overlay.LYRIC_SIZE
+
+
+def test_planner_order_follows_config(monkeypatch):
+    monkeypatch.setattr(footage_map, "qwen_can_run", lambda: (True, ""))
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "k")
+    monkeypatch.setattr(config, "PLANNER_PROVIDER", "auto")
+    assert engine.planner_chain() == ["qwen", "gemini"]
+    monkeypatch.setattr(config, "PLANNER_PROVIDER", "gemini")
+    assert engine.planner_chain() == ["gemini", "qwen"]
+    monkeypatch.setattr(footage_map, "qwen_can_run", lambda: (False, "low memory"))
+    monkeypatch.setattr(config, "PLANNER_PROVIDER", "qwen")
+    assert engine.planner_chain() == ["gemini"]
+
+
+def test_qwen_planner_answer_is_parsed_and_validated(monkeypatch):
+    monkeypatch.setattr(footage_map, "qwen_can_run", lambda: (True, ""))
+    monkeypatch.setattr(config, "PLANNER_PROVIDER", "qwen")
+    monkeypatch.setattr(footage_map, "qwen_generate",
+                        lambda prompt, max_tokens=600: 'Sure: {"span_id": 2, "reason": "chorus"} done')
+    answer, provider = engine._ask("prompt", engine.SpanPick, 1000)
+    assert provider == "qwen" and answer.span_id == 2
+
+
+def test_tags_from_vision_description():
+    info = footage_map.ShotInfo("s", 0, 1, "Crowd cheering under blue spotlights", "crowd", False,
+                                "medium", "excited", "blue spotlights", 8, "qwen")
+    assert set(footage_map.tags_for(info)) == {"crowd", "stage_lights"}
+    singer = footage_map.ShotInfo("s", 0, 1, "Male singer at the mic", "singer", True, "close", "", "", 6, "qwen")
+    assert footage_map.tags_for(singer) == ["artist_closeup"]
+
+
+def test_loaded_qwen_stays_usable_when_memory_drops(monkeypatch):
+    monkeypatch.setattr(footage_map, "_MODEL", object())  # model already loaded
+    monkeypatch.setattr(footage_map, "free_memory_gb", lambda: 0.5)
+    assert footage_map.qwen_can_run()[0]

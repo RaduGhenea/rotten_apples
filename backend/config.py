@@ -21,6 +21,10 @@ WHISPER_LANGUAGE: str = os.getenv("WHISPER_LANGUAGE", "")
 #   qwen   - Qwen3-VL locally (falls back to Gemini, then to tags, if it can't run)
 #   gemini - Gemini API (needs GEMINI_API_KEY; falls back to tags)
 VISION_PROVIDER: str = os.getenv("VISION_PROVIDER", "auto").strip().lower()
+# Who plans the edits (lyric segment + shot per beat), same choices as VISION_PROVIDER:
+#   auto - Qwen3-VL locally when it can run here, else Gemini; qwen / gemini - prefer that one.
+# Any failure falls through to the other, then to the rule-based plan.
+PLANNER_PROVIDER: str = os.getenv("PLANNER_PROVIDER", "auto").strip().lower()
 # Free memory (GB) required before loading Qwen (the 4-bit 4B model needs ~3-4 GB while running).
 QWEN_MIN_FREE_GB: float = float(os.getenv("QWEN_MIN_FREE_GB", "5"))
 # Clips rendered per video type (desktop app / POST /api/clips).

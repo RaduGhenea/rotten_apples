@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from schemas import AudioAnalysis, ShotsResult, Timeline
-from services import av_sync, engine, footage_map, moment_picker, song_map
+from services import av_sync, engine, footage_map, moment_picker, score_report, song_map
 from services.director import VariantPlanSpec
 from services.engine import EnginePlan, Span
 from strategies import all_strategies, get as get_strategy
@@ -54,6 +54,30 @@ def _shots_worth_describing(ranked: dict[str, list[Span]], shots: ShotsResult, q
     return ids
 
 
+def _tags_from_footage(shots: ShotsResult, footage: dict, job_dir: Path) -> ShotsResult:
+    """Shots never tagged by Gemini (VISION_PROVIDER=qwen skips tagging) get tags and energy
+    from their vision description, and their ranking score is recomputed with the same formula."""
+    from services.gemini_ranker import composite_score
+
+    changed = False
+    updated = []
+    for shot in shots.shots:
+        info = footage.get(shot.shot_id)
+        if not shot.tags and info is not None and info.source != "tags":
+            shot = shot.model_copy(update={
+                "tags": footage_map.tags_for(info),
+                "visual_energy": float(info.energy),
+                "composite_score": composite_score(float(info.energy), shot.sharpness, shot.motion),
+            })
+            changed = True
+        updated.append(shot)
+    if not changed:
+        return shots
+    result = shots.model_copy(update={"shots": updated})
+    (job_dir / "shots.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
+    return result
+
+
 @dataclass
 class EngineClip:
     clip_id: str
@@ -63,16 +87,33 @@ class EngineClip:
     plan: EnginePlan
 
 
-def score_song(song, strategies: tuple[Strategy, ...], job_dir: Path) -> dict[str, list[Span]]:
-    """One scoring pass over the song's segments for every strategy (saved to segments.json),
-    then each strategy's ranking."""
+def _key(span) -> tuple[float, float]:
+    return (round(span.start, 3), round(span.end, 3))
+
+
+def _write_segments(job_dir: Path, segments: list[Span], ranked: dict[str, list[Span]],
+                    used_by: dict[tuple[float, float], list[str]]) -> list[dict]:
+    """segments.json: every segment the ranking ran on, its features, its score from every
+    strategy, its rank in each strategy's shortlist (None = not shortlisted) and the clips
+    that used it. See services/score_report.py / debug_scores.py."""
+    ranks = {st: {_key(sp): k + 1 for k, sp in enumerate(spans)} for st, spans in ranked.items()}
+    rows = [{
+        "id": i, "start": s.start, "end": s.end, "lines": [ln.text for ln in s.lines], "features": s.features,
+        "scores": s.scores, "rank": {st: ranks[st].get(_key(s)) for st in ranked},
+        "used_by": used_by.get(_key(s), []),
+    } for i, s in enumerate(segments)]
+    (job_dir / "segments.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    return rows
+
+
+def score_song(song, strategies: tuple[Strategy, ...], job_dir: Path) -> tuple[list[Span], dict[str, list[Span]]]:
+    """One scoring pass over the song's segments for every strategy, then each strategy's
+    ranking (shortlist offered to its planner)."""
     segments = engine.candidate_segments(song)
     engine.score_segments(segments, strategies)
-    (job_dir / "segments.json").write_text(json.dumps([
-        {"start": s.start, "end": s.end, "lines": [ln.text for ln in s.lines], "features": s.features,
-         "scores": s.scores} for s in segments
-    ], ensure_ascii=False, indent=1), encoding="utf-8")
-    return {st.id: engine.rank_segments(segments, st.id) for st in strategies}
+    ranked = {st.id: engine.rank_segments(segments, st.id) for st in strategies}
+    _write_segments(job_dir, segments, ranked, {})
+    return segments, ranked
 
 
 def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: ShotsResult, lyrics_text: str,
@@ -85,7 +126,7 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
     song = song_map.build_song_map(str(job_dir / "audio.wav"), lyrics_text, audio.beats, str(job_dir))
     if not song.lines:
         raise ValueError("The lyrics could not be matched to the singing in this video.")
-    ranked = score_song(song, strategies, job_dir)
+    segments, ranked = score_song(song, strategies, job_dir)
     quality = moment_picker.load_or_sample(str(job_dir), list(shots.shots))
     offset = av_sync.song_to_video_offset(str(job_dir), has_master)
     video_dur = _video_duration(job_dir / "source.mp4")
@@ -93,10 +134,12 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
         str(job_dir), list(shots.shots),
         _shots_worth_describing(ranked, shots, quality, offset, max(SPANS_TO_DESCRIBE, count + 1)),
     )
+    shots = _tags_from_footage(shots, footage, job_dir)
     log.info("Song map: %d aligned lines; footage map: %d shots (%s)", len(song.lines), len(footage),
              ", ".join(f"{src}: {sum(f.source == src for f in footage.values())}" for src in ("qwen", "gemini", "tags")))
 
     clips: list[EngineClip] = []
+    used_by: dict[tuple[float, float], list[str]] = {}
     for strategy in strategies:
         used: list[tuple[float, float]] = []
         for i in range(count):
@@ -116,6 +159,11 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
                 break
             used.append((timeline.audio.start, timeline.audio.end))
             clips.append(EngineClip(clip_id, strategy.id, preset, timeline, plan))
+            chosen = next((sp for sp in ranked[strategy.id] if sp.span_id == plan.span_id), None)
+            if chosen is not None:
+                used_by.setdefault(_key(chosen), []).append(clip_id)
+    rows = _write_segments(job_dir, segments, ranked, used_by)
+    log.info("Scoring pass (%d segments):\n%s", len(rows), score_report.format_table(rows))
     if not clips:
         raise ValueError("No part of the song was long enough to make a clip.")
     return clips

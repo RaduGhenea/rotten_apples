@@ -109,7 +109,8 @@ def run_clips_pipeline(job_id: str) -> None:
         stage, progress = "vision", 30
         _status(job_id, stage, progress)
         raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
-        shots = gemini_ranker.rank_shots(raw_shots, str(d), "")
+        # VISION_PROVIDER=qwen: no Gemini tagging; Qwen's shot descriptions provide the tags.
+        shots = gemini_ranker.rank_shots(raw_shots, str(d), "", use_gemini=config.VISION_PROVIDER != "qwen")
         _write(d / "shots.json", shots.model_dump_json(indent=2))
 
         stage, progress = "director", 45

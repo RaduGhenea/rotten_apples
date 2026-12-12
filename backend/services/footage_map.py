@@ -97,7 +97,7 @@ def _from_tags(shot: Shot) -> ShotInfo:
         subject, size = "other", "medium"
     return ShotInfo(
         shot_id=shot.shot_id, start=shot.start, end=shot.end,
-        description=", ".join(shot.tags) or "untagged shot", subject=subject,
+        description=", ".join(shot.tags) or "live footage", subject=subject,
         # Without a vision model we can't tell; close-ups of the artist are assumed singing.
         singing_visible=subject == "singer", shot_size=size, mood="", lighting="",
         energy=int(round(shot.visual_energy)), source="tags",
@@ -165,6 +165,8 @@ def free_memory_gb() -> float | None:
 
 
 def qwen_can_run() -> tuple[bool, str]:
+    if _MODEL is not None:  # already loaded: its own memory use must not count against it
+        return True, ""
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return False, "Qwen (MLX) needs Apple silicon"
     try:
@@ -217,6 +219,38 @@ def _describe(image_path: Path) -> str:
     out = generate(model, processor, prompt, image=[str(image_path)], max_tokens=MAX_TOKENS,
                    temperature=0.0, verbose=False)
     return out.text if hasattr(out, "text") else str(out)
+
+
+def qwen_generate(prompt: str, max_tokens: int = 600) -> str:
+    """Text-only generation with the same local Qwen model (used by the engine's planner)."""
+    from mlx_vlm import generate
+    from mlx_vlm.prompt_utils import apply_chat_template
+
+    model, processor, cfg = _load_qwen()
+    with _MODEL_LOCK:  # one generation at a time on the shared model
+        formatted = apply_chat_template(processor, cfg, prompt, num_images=0)
+        out = generate(model, processor, formatted, max_tokens=max_tokens, temperature=0.0, verbose=False)
+    return out.text if hasattr(out, "text") else str(out)
+
+
+def tags_for(info: ShotInfo) -> list[str]:
+    """Shot tags (schemas.ShotTag) derived from a vision description, for shots that were
+    never tagged by Gemini (VISION_PROVIDER=qwen skips Gemini tagging)."""
+    tags: list[str] = []
+    text = f"{info.description} {info.lighting}".lower()
+    if info.subject == "crowd" or "crowd" in text or "audience" in text:
+        tags.append("crowd")
+    if info.subject in ("singer", "band") and info.shot_size in ("close", "medium"):
+        tags.append("artist_closeup")
+    if info.shot_size == "wide" and info.subject in ("stage", "band", "singer"):
+        tags.append("wide_stage")
+    if any(w in text for w in ("light", "spotlight", "laser", "beam")):
+        tags.append("stage_lights")
+    if any(w in text for w in ("fire", "pyro", "flame", "sparks")):
+        tags.append("stage_fire")
+    if "silhouette" in text:
+        tags.append("silhouette")
+    return tags
 
 
 def _describe_qwen(items: list[tuple[Shot, Path]]) -> dict[str, ShotInfo]:

@@ -448,8 +448,11 @@ def tag_with_gemini(sheets: list[dict], user_focus: str) -> dict[str, dict]:
 # --- public API ---------------------------------------------------------------
 
 
-def rank_shots(shots: list[RawShot], job_dir: str, user_focus: str = "") -> ShotsResult:
-    """Build 4x4 numbered contact sheets, tag via parallel Gemini Flash, score & save ``shots.json``."""
+def rank_shots(shots: list[RawShot], job_dir: str, user_focus: str = "", use_gemini: bool = True) -> ShotsResult:
+    """Build 4x4 numbered contact sheets, tag via parallel Gemini Flash, score & save ``shots.json``.
+
+    ``use_gemini=False`` skips tagging (no API call): shots are ranked on sharpness and motion only
+    (the same fallback used when Gemini fails); the lyrics engine fills tags in from Qwen later."""
     width, height, fps = _probe_video_meta(job_dir, shots)
     if not shots:
         result = ShotsResult(video_width=width, video_height=height, fps=fps, shots=[])
@@ -462,11 +465,12 @@ def rank_shots(shots: list[RawShot], job_dir: str, user_focus: str = "") -> Shot
     selected = [s for s in shots if s.shot_id in selected_ids]
 
     tagged: dict[str, dict] = {}
-    try:
-        sheets = build_contact_sheets(selected, job_dir)
-        tagged = tag_with_gemini(sheets, user_focus)
-    except Exception:
-        log.exception("Contact-sheet/Gemini stage failed; using fallback ranking for all shots")
+    if use_gemini:
+        try:
+            sheets = build_contact_sheets(selected, job_dir)
+            tagged = tag_with_gemini(sheets, user_focus)
+        except Exception:
+            log.exception("Contact-sheet/Gemini stage failed; using fallback ranking for all shots")
 
     ranked: list[Shot] = []
     for raw in shots:
