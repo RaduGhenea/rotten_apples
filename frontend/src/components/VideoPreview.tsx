@@ -39,11 +39,7 @@ export default function VideoPreview({
 
   return (
     <div className="preview-region">
-      <header className="panel-titlebar">
-        <h2>PREVIEW</h2>
-      </header>
       <div className="preview-canvas">
-        <span className="output-name">{videoUrl ? outputName : "No rendered output"}</span>
         {src ? (
           <div className="preview-device">
             <span className="device-notch" aria-hidden="true" />
@@ -64,12 +60,13 @@ export default function VideoPreview({
           </div>
         )}
       </div>
-      {timeline && (
-        <div className="preview-meta">
-          <span>{clipLabel || activeClip?.shot_id || "Full edit"}</span>
+      <div className="preview-meta">
+        <span>{clipLabel || activeClip?.shot_id || (videoUrl ? outputName : "No rendered output")}</span>
+        {videoUrl && <span className="preview-meta-name">{outputName}</span>}
+        {timeline && (
           <span>{formatTime(timeline.audio.end - timeline.audio.start)} / {timeline.aspect_ratio}</span>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
