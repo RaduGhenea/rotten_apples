@@ -36,8 +36,11 @@ MAX_SLOT = 1.8
 MAX_CANDIDATES = 25
 MAX_TIMELINE_SEC = 15.0
 HOOK_DURATION = 4.5
+# Gemini rejects deadlines under 10 s; real latency is ~0.5-2 s.
 GENERATE_TIMEOUT_MS = 10_000
-MUTATE_TIMEOUT_MS = 5_000
+MUTATE_TIMEOUT_MS = 10_000
+# Golden-ratio step: spreads repeated uses of one shot over different moments of it.
+_REUSE_STEP = 0.381966
 
 FALLBACK_HOOKS = [
     "this song would go platinum in the 2000s",
@@ -82,7 +85,8 @@ def _beat_period(audio: AudioAnalysis, beats: list[float]) -> float:
 
 def _window_beats(audio: AudioAnalysis) -> list[float]:
     w = audio.best_window
-    return [b for b in audio.beats if w.start <= b <= w.end]
+    # Sorted and de-duplicated: repeated beat times would create zero-length cuts.
+    return sorted({round(b, 3) for b in audio.beats if w.start <= b <= w.end})
 
 
 BEAT_MULTIPLES = (1, 2, 4, 8)
@@ -154,6 +158,9 @@ def _candidates(shots: ShotsResult, min_len: float) -> list[Shot]:
 
 def _fit_sequence(picks: list[str], candidates: list[Shot], n: int) -> list[str]:
     """Valid ids only, exactly n long, no two identical consecutive shots."""
+    if not candidates:
+        # Cycling an empty list below would never reach n.
+        raise ValueError("No usable shots were found in the video. Try a longer or brighter clip.")
     valid = {s.shot_id for s in candidates}
     seq = [p for p in picks if p in valid]
     if not seq:
@@ -211,11 +218,19 @@ def _build_timeline(
     ai_disclosure_badge: bool = True,
 ) -> Timeline:
     by_id = {s.shot_id: s for s in shots.shots}
+    uses: dict[str, int] = {}
     clips: list[Clip] = []
     for i, ((t0, t1), sid) in enumerate(zip(grid.slots, shot_ids), start=1):
         shot = by_id[sid]
         length = t1 - t0
-        in_sec = max(0.0, shot.start + max(0.0, (shot.end - shot.start) - length) / 2)
+        # First use: middle of the shot. Reuses of a long take: other moments of it.
+        n = uses.get(sid, 0)
+        uses[sid] = n + 1
+        slack = max(0.0, (shot.end - shot.start) - length)
+        in_sec = shot.start + slack * ((0.5 + n * _REUSE_STEP) % 1.0)
+        # A shot shorter than its slot: end the cut at the shot's end instead of running
+        # past it (past the last shot means past the end of the video, which desyncs audio).
+        in_sec = max(0.0, min(in_sec, shot.end - length))
         clips.append(
             Clip(
                 clip_id=f"c_{i:02d}",
@@ -243,6 +258,13 @@ def _build_timeline(
 # --- Gemini -------------------------------------------------------------------
 
 
+def _thinking_off(types):
+    # 2.5 models take a token budget; 3.x models only accept a thinking level.
+    if config.GEMINI_MODEL.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
+    return types.ThinkingConfig(thinking_level="minimal")
+
+
 def _ask_gemini(prompt: str, schema: type[BaseModel], timeout_ms: int) -> BaseModel:
     """One retry, then raise; callers fall back to deterministic logic."""
     if not config.GEMINI_API_KEY:
@@ -256,7 +278,7 @@ def _ask_gemini(prompt: str, schema: type[BaseModel], timeout_ms: int) -> BaseMo
         response_mime_type="application/json",
         response_schema=schema,
         temperature=0.7,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        thinking_config=_thinking_off(types),
     )
     last_exc: Exception | None = None
     for attempt in range(2):
@@ -341,6 +363,8 @@ def generate_timeline(
 ) -> Timeline:
     grid = build_grid(audio)
     candidates = _candidates(shots, max(b - a for a, b in grid.slots))
+    if not candidates:
+        raise ValueError("No usable shots were found in the video. Try a longer or brighter clip.")
 
     try:
         pick = _ask_gemini(_generate_prompt(candidates, grid, template, user_prompt), DirectorPick, GENERATE_TIMEOUT_MS)
@@ -397,7 +421,7 @@ def _heuristic_plan(current: Timeline, candidates: list[Shot], edit_prompt: str)
     else:
         shot_ids = current_ids
 
-    m = re.search(r"(?:caption|hook|text)\s+(?:to|:)\s*[\"']?(.+?)[\"']?\s*$", edit_prompt, re.I)
+    m = re.search(r"(?:caption|hook|text)(?:\s+to\b|\s*:)\s*[\"']?(.+?)[\"']?\s*$", edit_prompt, re.I)
     if m:
         return EditPlan(pace=pace, shot_ids=shot_ids, hook_action="replace", hook_text=m.group(1))
     if re.search(r"(remove|no|drop|delete)\s+(the\s+)?(caption|hook|text)", p):
@@ -419,7 +443,9 @@ def mutate_timeline(
     period = _beat_period(audio, _window_beats(audio))
     k = _infer_beats_per_cut(current_timeline, audio)
     grids = {pace: build_grid(audio, _shift_pace(k, period, pace)) for pace in ("same", "faster", "slower")}
-    candidates = _candidates(shots, max(b - a for g in grids.values() for a, b in g.slots))
+    # Min shot length from the current pace: the slowest pace would shrink the pool needlessly;
+    # shots too short for a slower pace are handled by the clamp in _build_timeline.
+    candidates = _candidates(shots, max(b - a for a, b in grids["same"].slots))
     # Shots already in the edit stay eligible even if they fell out of the top 25.
     in_edit = {c.shot_id for c in current_timeline.clips}
     candidates += [s for s in shots.shots if s.shot_id in in_edit and s not in candidates]

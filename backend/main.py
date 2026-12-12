@@ -5,9 +5,12 @@ Run from backend/:  uvicorn main:app --reload --port 8000
 
 import json
 import logging
+import os
+import re
 import shutil
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
@@ -33,7 +36,32 @@ from services import audio_analyzer, director, exporters, gemini_ranker, ingest,
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("clipper")
 
-app = FastAPI(title="HACKSTAGE Clipper")
+TERMINAL_STAGES = ("done", "error")
+
+
+def _recover_interrupted_jobs() -> None:
+    """Pipelines run in this process; after a restart (or --reload) unfinished jobs would poll forever."""
+    for status_file in config.WORKSPACE_DIR.glob("*/status.json"):
+        try:
+            status = JobStatus.model_validate_json(status_file.read_text())
+        except Exception:
+            continue
+        if status.stage not in TERMINAL_STAGES:
+            _atomic_write(
+                status_file,
+                JobStatus(stage="error", progress=100, error="Interrupted by a server restart. Please upload again.")
+                .model_dump_json(),
+            )
+            log.warning("Marked interrupted job %s as error", status_file.parent.name)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _recover_interrupted_jobs()
+    yield
+
+
+app = FastAPI(title="HACKSTAGE Clipper", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.CORS_ORIGINS,
@@ -46,20 +74,33 @@ app.mount("/static", StaticFiles(directory=config.WORKSPACE_DIR), name="static")
 # --- job state helpers (state lives as JSON files in workspace/{job_id}/) -----
 
 
+_JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _job_dir(job_id: str) -> Path:
+    if not _JOB_ID_RE.fullmatch(job_id):  # blocks "..", which would point outside the workspace
+        raise HTTPException(404, f"Unknown job {job_id}")
     d = config.job_dir(job_id)
     if not d.is_dir():
         raise HTTPException(404, f"Unknown job {job_id}")
     return d
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via temp file + rename, so concurrent readers (status polling, /result,
+    /export) never see a half-written or empty JSON file."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def _set_status(job_id: str, stage: JobStage, progress: int, error: str | None = None) -> None:
     status = JobStatus(stage=stage, progress=progress, error=error)
-    (config.job_dir(job_id) / "status.json").write_text(status.model_dump_json())
+    _atomic_write(config.job_dir(job_id) / "status.json", status.model_dump_json())
 
 
 def _write(path: Path, model) -> None:
-    path.write_text(model.model_dump_json(indent=2))
+    _atomic_write(path, model.model_dump_json(indent=2))
 
 
 def _read_status(d: Path) -> JobStatus:
@@ -126,7 +167,7 @@ def run_pipeline(job_id: str) -> None:
 
 
 @app.post("/api/jobs", response_model=JobCreated)
-async def create_job(
+def create_job(
     background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
     audio: UploadFile | None = File(None),
@@ -148,7 +189,7 @@ async def create_job(
             shutil.copyfileobj(audio.file, f)
 
     params = {"template": template, "artist_prompt": artist_prompt, "audio_path": audio_path}
-    (d / "job.json").write_text(json.dumps(params, indent=2))
+    _atomic_write(d / "job.json", json.dumps(params, indent=2))
     _set_status(job_id, "ingest", 0)
 
     background_tasks.add_task(run_pipeline, job_id)
@@ -201,6 +242,8 @@ def reedit(job_id: str, body: ReeditRequest) -> JobResult:
 @app.get("/api/jobs/{job_id}/export/{fmt}")
 def export(job_id: str, fmt: ExportFormat) -> FileResponse:
     d = _job_dir(job_id)
+    if _read_status(d).stage != "done":
+        raise HTTPException(409, "Job not finished yet")
     timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
     if fmt == "fcpxml":
         path = exporters.export_fcpxml(timeline, str(d))
