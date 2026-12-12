@@ -2,14 +2,22 @@
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 
+import config
 from schemas import AudioAnalysis
+from services import lyrics_align
 
 log = logging.getLogger(__name__)
 
-_WHISPER_MODEL = None
+_WHISPER_MODELS: dict[str, object] = {}
 _WHISPER_MODEL_LOCK = threading.Lock()
+# A stuck model download or a slow transcription must not hang the whole job forever:
+# after this many seconds the job continues without lyrics.
+_LYRICS_TIMEOUT_SEC = 90
+_LYRICS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lyrics")
 
 _SAMPLE_RATE = 22_050
 _HOP_LENGTH = 512
@@ -20,19 +28,15 @@ _WHISPER_SAMPLE_RATE = 16_000
 
 
 def _load_whisper_model():
-    """Load and reuse the small CPU model only when lyric extraction is requested."""
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is None:
+    """Load and reuse the CPU model (config.WHISPER_MODEL) only when lyrics are requested."""
+    name = config.WHISPER_MODEL
+    if name not in _WHISPER_MODELS:
         with _WHISPER_MODEL_LOCK:
-            if _WHISPER_MODEL is None:
+            if name not in _WHISPER_MODELS:
                 from faster_whisper import WhisperModel
 
-                _WHISPER_MODEL = WhisperModel(
-                    "tiny",
-                    device="cpu",
-                    compute_type="int8",
-                )
-    return _WHISPER_MODEL
+                _WHISPER_MODELS[name] = WhisperModel(name, device="cpu", compute_type="int8")
+    return _WHISPER_MODELS[name]
 
 
 def _best_energy_window(audio, sample_rate: int, librosa, numpy) -> dict[str, float]:
@@ -86,6 +90,7 @@ def _extract_words(
     window_end: float,
     librosa,
     numpy,
+    lyrics_text: str | None = None,
 ) -> list[dict[str, float | str]]:
     """Transcribe only the selected audio slice and return absolute timestamps."""
     start_sample = max(0, int(round(window_start * sample_rate)))
@@ -106,6 +111,9 @@ def _extract_words(
         word_timestamps=True,
         beam_size=1,
         condition_on_previous_text=False,
+        # Forcing the language stops Whisper "detecting" e.g. Japanese on a Romanian live mix.
+        language=config.WHISPER_LANGUAGE or None,
+        # No initial_prompt with the lyrics: on a live mix it made Whisper hallucinate more.
     )
 
     words: list[dict[str, float | str]] = []
@@ -125,10 +133,20 @@ def _extract_words(
                         "end": absolute_end,
                     }
                 )
+
+    if lyrics_text and lyrics_text.strip():
+        # Use Whisper only for timing; the text shown is the artist's pasted lyrics.
+        aligned = lyrics_align.align(words, lyrics_text)
+        if not aligned:
+            log.warning("Pasted lyrics did not align with the audio; continuing without lyrics")
+        return aligned
+    if not lyrics_align.looks_like_latin_text(words):
+        log.warning("Transcript looks like the wrong language/script; continuing without lyrics")
+        return []
     return words
 
 
-def analyze_audio(wav_path: str, extract_lyrics: bool = False) -> AudioAnalysis:
+def analyze_audio(wav_path: str, extract_lyrics: bool = False, lyrics_text: str | None = None) -> AudioAnalysis:
     """Analyze a normalized WAV and return its beat, energy, and optional lyric data.
 
     The non-lyrics path is intended to meet the under-10-second analysis target.
@@ -181,14 +199,20 @@ def analyze_audio(wav_path: str, extract_lyrics: bool = False) -> AudioAnalysis:
     words: list[dict[str, float | str]] = []
     if extract_lyrics:
         try:
-            words = _extract_words(
+            future = _LYRICS_POOL.submit(
+                _extract_words,
                 audio,
                 sample_rate,
                 best_window["start"],
                 best_window["end"],
                 librosa,
                 np,
+                lyrics_text,
             )
+            words = future.result(timeout=_LYRICS_TIMEOUT_SEC)
+        except FutureTimeout:
+            log.error("Lyric extraction took over %ss (model download?); continuing without lyrics",
+                      _LYRICS_TIMEOUT_SEC)
         except Exception:
             # Keep the audio analysis usable if the optional model cannot load,
             # download, or transcribe during a demo.

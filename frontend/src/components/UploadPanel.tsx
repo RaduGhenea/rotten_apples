@@ -43,6 +43,7 @@ export default function UploadPanel({
   const [audio, setAudio] = useState<File | null>(null);
   const [template, setTemplate] = useState<TemplateName>("pov_concert_cut");
   const [prompt, setPrompt] = useState("");
+  const [lyrics, setLyrics] = useState("");
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,7 +87,13 @@ export default function UploadPanel({
     setSubmitting(true);
     setError(null);
     try {
-      const { job_id } = await createJob({ video, audio, template, artistPrompt: prompt.trim() });
+      const { job_id } = await createJob({
+        video,
+        audio,
+        template,
+        artistPrompt: prompt.trim(),
+        lyrics: template === "kinetic_lyrics" ? lyrics.trim() : "",
+      });
       onCreated(job_id, Boolean(audio));
       setSubmitting(false);
     } catch (requestError) {
@@ -158,6 +165,22 @@ export default function UploadPanel({
         value={prompt}
         onChange={(event) => setPrompt(event.target.value)}
       />
+
+      {template === "kinetic_lyrics" && (
+        <>
+          <label className="field-label" htmlFor="song-lyrics">LYRICS (OPTIONAL)</label>
+          <textarea
+            className="focus-input artist-prompt"
+            id="song-lyrics"
+            name="lyrics"
+            autoComplete="off"
+            placeholder="Paste the song lyrics for accurate timing (recommended for non-English songs)."
+            rows={4}
+            value={lyrics}
+            onChange={(event) => setLyrics(event.target.value)}
+          />
+        </>
+      )}
 
       <div className="audio-picker-row">
         <label className="audio-picker" htmlFor="audio-upload">

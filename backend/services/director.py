@@ -11,12 +11,14 @@ import json
 import logging
 import re
 import statistics
+from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel
 
 import config
+from services import moment_picker
 from schemas import (
     AudioAnalysis,
     Clip,
@@ -34,6 +36,9 @@ log = logging.getLogger("clipper.director")
 MIN_SLOT = 0.8
 MAX_SLOT = 1.8
 MAX_CANDIDATES = 25
+QUALITY_POOL = 40  # shots sampled for moment quality before picking the top MAX_CANDIDATES
+WIDE_PENALTY = 0.8  # wide stage shots look tiny once cropped to 9:16
+WIDE_SHARE = 0.25  # at most ~1 in 4 cuts may be a wide stage shot
 MAX_TIMELINE_SEC = 15.0
 HOOK_DURATION = 4.5
 # Gemini rejects deadlines under 10 s; real latency is ~0.5-2 s.
@@ -149,11 +154,72 @@ def _infer_beats_per_cut(timeline: Timeline, audio: AudioAnalysis) -> int:
 # --- candidates & timeline building -------------------------------------------
 
 
-def _candidates(shots: ShotsResult, min_len: float) -> list[Shot]:
+def _rank_key(s: Shot) -> tuple[bool, float]:
+    # Gemini-tagged shots first (untagged ones were never looked at), wide shots penalised.
+    penalty = WIDE_PENALTY if "wide_stage" in s.tags else 1.0
+    return (bool(s.tags), s.composite_score * penalty)
+
+
+def _candidates(
+    shots: ShotsResult, min_len: float, quality: dict[str, list] | None = None, limit: int = MAX_CANDIDATES
+) -> list[Shot]:
     usable = [s for s in shots.shots if "unusable" not in s.tags]
-    ranked = sorted(usable or shots.shots, key=lambda s: s.composite_score, reverse=True)
+    ranked = sorted(usable or shots.shots, key=_rank_key, reverse=True)
     long_enough = [s for s in ranked if s.end - s.start >= min_len]
-    return (long_enough or ranked)[:MAX_CANDIDATES]
+    pool = long_enough or ranked
+    if quality:
+        bright = [s for s in pool if moment_picker.has_clean_window(s, quality.get(s.shot_id, []), min_len)]
+        if len(bright) >= 3:  # never filter down to (almost) nothing
+            pool = bright
+    return pool[:limit]
+
+
+def _quality_candidates(
+    shots: ShotsResult, min_len: float, job_dir: str | None
+) -> tuple[list[Shot], dict[str, list]]:
+    """Sample moment quality for the best shots, then drop shots that are dark throughout."""
+    pool = _candidates(shots, min_len, limit=QUALITY_POOL)
+    try:
+        quality = moment_picker.load_or_sample(job_dir, pool)
+    except Exception as exc:  # analysis must never break the edit
+        log.warning("Moment sampling failed, using shot middles: %s", exc)
+        quality = {}
+    return _candidates(shots, min_len, quality), quality
+
+
+def _diversify(seq: list[str], candidates: list[Shot], wide_share: float = WIDE_SHARE) -> list[str]:
+    """Keep the picked order but avoid repetitive runs: no identical or same-look shots back to
+    back, no wide shot after a wide shot, and at most `wide_share` wide stage shots overall."""
+    by_id = {s.shot_id: s for s in candidates}
+    wide_cap = max(1, int(len(seq) * wide_share))
+
+    def is_wide(sid: str) -> bool:
+        return "wide_stage" in by_id[sid].tags
+
+    out: list[str] = []
+    wide_used = 0
+    for sid in seq:
+        prev = out[-1] if out else None
+
+        def ok(c: str) -> bool:
+            if c == prev:
+                return False
+            if is_wide(c) and (wide_used >= wide_cap or (prev is not None and is_wide(prev))):
+                return False
+            same_look = prev is not None and by_id[c].tags and set(by_id[c].tags) == set(by_id[prev].tags)
+            return not same_look
+
+        if not ok(sid):
+            used = Counter(out)
+            # Least-used acceptable shot; sorted() is stable, so ties keep the score order.
+            alternatives = sorted((c.shot_id for c in candidates if ok(c.shot_id)), key=lambda c: used[c])
+            if alternatives:
+                sid = alternatives[0]
+            elif sid == prev:
+                sid = next((c.shot_id for c in candidates if c.shot_id != prev), sid)
+        out.append(sid)
+        wide_used += is_wide(sid)
+    return out
 
 
 def _fit_sequence(picks: list[str], candidates: list[Shot], n: int) -> list[str]:
@@ -216,8 +282,10 @@ def _build_timeline(
     shots: ShotsResult,
     hook: OverlayHook | None,
     ai_disclosure_badge: bool = True,
+    quality: dict[str, list] | None = None,
 ) -> Timeline:
     by_id = {s.shot_id: s for s in shots.shots}
+    quality = quality or {}
     uses: dict[str, int] = {}
     clips: list[Clip] = []
     for i, ((t0, t1), sid) in enumerate(zip(grid.slots, shot_ids), start=1):
@@ -226,8 +294,12 @@ def _build_timeline(
         # First use: middle of the shot. Reuses of a long take: other moments of it.
         n = uses.get(sid, 0)
         uses[sid] = n + 1
-        slack = max(0.0, (shot.end - shot.start) - length)
-        in_sec = shot.start + slack * ((0.5 + n * _REUSE_STEP) % 1.0)
+        windows = moment_picker.ranked_windows(shot, quality.get(sid, []), length)
+        if n < len(windows):
+            in_sec = windows[n]  # best (then next-best, non-overlapping) moment of the shot
+        else:
+            slack = max(0.0, (shot.end - shot.start) - length)
+            in_sec = shot.start + slack * ((0.5 + n * _REUSE_STEP) % 1.0)
         # A shot shorter than its slot: end the cut at the shot's end instead of running
         # past it (past the last shot means past the end of the video, which desyncs audio).
         in_sec = max(0.0, min(in_sec, shot.end - length))
@@ -322,6 +394,9 @@ Return:
 - shot_ids: exactly {len(grid.slots)} shot_ids from the list above, in playback order.
   Open with a strong, recognisable shot; put the highest-energy shots (stage_fire, crowd)
   where the energy peaks; never use the same shot twice in a row; follow the user direction.
+  The 16:9 footage is cropped to 9:16 vertical: wide_stage shots become tiny, so use them
+  at most once in every 4 slots and prefer artist_closeup, artist_entry, crowd and silhouette.
+  Alternate between different kinds of shots instead of repeating the same look.
 - hook_text: one native TikTok hook caption, lowercase, max 60 characters, no hashtags, no emojis.
 """
 
@@ -360,9 +435,10 @@ def generate_timeline(
     user_prompt: str = "",
     job_id: str = "mock",
     audio_source: str = "source.mp4",
+    job_dir: str | None = None,
 ) -> Timeline:
     grid = build_grid(audio)
-    candidates = _candidates(shots, max(b - a for a, b in grid.slots))
+    candidates, quality = _quality_candidates(shots, max(b - a for a, b in grid.slots), job_dir)
     if not candidates:
         raise ValueError("No usable shots were found in the video. Try a longer or brighter clip.")
 
@@ -381,9 +457,11 @@ def generate_timeline(
         audio=audio,
         audio_source=audio_source,
         grid=grid,
-        shot_ids=_fit_sequence(picks, candidates, len(grid.slots)),
+        shot_ids=_diversify(_fit_sequence(picks, candidates, len(grid.slots)), candidates),
         shots=shots,
-        hook=_hook(hook_text, total),
+        # The lyric template shows lyrics only, like the reference clip.
+        hook=_hook(hook_text, total) if template == "pov_concert_cut" else None,
+        quality=quality,
     )
 
 
@@ -434,6 +512,7 @@ def mutate_timeline(
     shots: ShotsResult,
     edit_prompt: str,
     audio: AudioAnalysis | None = None,
+    job_dir: str | None = None,
 ) -> Timeline:
     if audio is None:
         # Without audio analysis we cannot rebuild the beat grid; keep the edit as is.
@@ -445,7 +524,7 @@ def mutate_timeline(
     grids = {pace: build_grid(audio, _shift_pace(k, period, pace)) for pace in ("same", "faster", "slower")}
     # Min shot length from the current pace: the slowest pace would shrink the pool needlessly;
     # shots too short for a slower pace are handled by the clamp in _build_timeline.
-    candidates = _candidates(shots, max(b - a for a, b in grids["same"].slots))
+    candidates, quality = _quality_candidates(shots, max(b - a for a, b in grids["same"].slots), job_dir)
     # Shots already in the edit stay eligible even if they fell out of the top 25.
     in_edit = {c.shot_id for c in current_timeline.clips}
     candidates += [s for s in shots.shots if s.shot_id in in_edit and s not in candidates]
@@ -475,8 +554,14 @@ def mutate_timeline(
         audio=audio,
         audio_source=current_timeline.audio.source_file,
         grid=grid,
-        shot_ids=_fit_sequence(plan.shot_ids, candidates, len(grid.slots)),
+        # An explicit request for wide shots lifts the 1-in-4 cap.
+        shot_ids=_diversify(
+            _fit_sequence(plan.shot_ids, candidates, len(grid.slots)),
+            candidates,
+            wide_share=0.5 if "wide" in edit_prompt.lower() else WIDE_SHARE,
+        ),
         shots=shots,
         hook=hook,
         ai_disclosure_badge=current_timeline.ai_disclosure_badge,
+        quality=quality,
     )

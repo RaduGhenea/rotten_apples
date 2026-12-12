@@ -16,12 +16,14 @@ export async function createJob(params: {
   audio?: File | null;
   template: TemplateName;
   artistPrompt?: string;
+  lyrics?: string;
 }): Promise<{ job_id: string }> {
   const form = new FormData();
   form.append("video", params.video);
   if (params.audio) form.append("audio", params.audio);
   form.append("template", params.template);
   form.append("artist_prompt", params.artistPrompt ?? "");
+  form.append("lyrics", params.lyrics ?? "");
   return json(await fetch(`${BASE}/api/jobs`, { method: "POST", body: form }));
 }
 

@@ -133,7 +133,9 @@ def run_pipeline(job_id: str) -> None:
 
         _set_status(job_id, "audio", 20)
         audio = audio_analyzer.analyze_audio(
-            str(d / "audio.wav"), extract_lyrics=params["template"] == "kinetic_lyrics"
+            str(d / "audio.wav"),
+            extract_lyrics=params["template"] == "kinetic_lyrics",
+            lyrics_text=params.get("lyrics") or None,
         )
         _write(d / "audio_analysis.json", audio)
 
@@ -151,6 +153,7 @@ def run_pipeline(job_id: str) -> None:
             params.get("artist_prompt", ""),
             job_id=job_id,
             audio_source=Path(audio_path).name if audio_path else "source.mp4",
+            job_dir=str(d),
         )
         _write(d / "timeline.json", timeline)
 
@@ -173,6 +176,7 @@ def create_job(
     audio: UploadFile | None = File(None),
     template: TemplateName = Form("pov_concert_cut"),
     artist_prompt: str = Form(""),
+    lyrics: str = Form(""),  # optional pasted song lyrics, used to time the kinetic lyric reveal
 ) -> JobCreated:
     job_id = uuid.uuid4().hex[:12]
     d = config.job_dir(job_id)
@@ -188,7 +192,7 @@ def create_job(
         with open(audio_path, "wb") as f:
             shutil.copyfileobj(audio.file, f)
 
-    params = {"template": template, "artist_prompt": artist_prompt, "audio_path": audio_path}
+    params = {"template": template, "artist_prompt": artist_prompt, "audio_path": audio_path, "lyrics": lyrics}
     _atomic_write(d / "job.json", json.dumps(params, indent=2))
     _set_status(job_id, "ingest", 0)
 
@@ -226,7 +230,7 @@ def reedit(job_id: str, body: ReeditRequest) -> JobResult:
         shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
         audio = AudioAnalysis.model_validate_json((d / "audio_analysis.json").read_text())
 
-        new_timeline = director.mutate_timeline(timeline, shots, body.prompt, audio=audio)
+        new_timeline = director.mutate_timeline(timeline, shots, body.prompt, audio=audio, job_dir=str(d))
         # Render first: if it fails, the previous timeline.json stays consistent with output.mp4.
         try:
             renderer.render_timeline(new_timeline, str(d))

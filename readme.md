@@ -66,13 +66,15 @@ Every rendered MP4 carries an "AI-Assisted Edit" badge and metadata tag (on by d
 
 **AI models**
 - Google Gemini `gemini-3.5-flash-lite` (via `google-genai`): shot tagging, timeline generation, re-edit
-- OpenAI Whisper via `faster-whisper` (`tiny`/`base`): lyric word timestamps
+- OpenAI Whisper via `faster-whisper` (`base` by default, `WHISPER_MODEL`): lyric word timestamps;
+  pasted lyrics are aligned to its timings (`services/lyrics_align.py`)
 
 **Open-source libraries**
 - Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect,
   OpenCV, librosa, soundfile, NumPy, Pillow, faster-whisper, OpenTimelineIO, pytest
 - Media: FFmpeg
 - Frontend: React, Vite, TypeScript, Tailwind CSS
+- Font: Roboto Condensed (SIL Open Font License, `backend/assets/fonts/`), used for burned-in text
 
 **Datasets**
 - TODO: list any test footage / audio used and its license.
