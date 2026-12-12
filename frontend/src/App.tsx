@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { getResult, getStatus } from "./api/client";
-import type { JobResult, JobStatus } from "./api/types";
+import { ApiHttpError, getResult, getStatus } from "./api/client";
+import type { JobResult, JobStatus, VariantResult } from "./api/types";
 import ClipList from "./components/ClipList";
 import DetailsPanel from "./components/DetailsPanel";
 import ExportModal from "./components/ExportModal";
@@ -8,12 +8,14 @@ import PipelineProgress from "./components/PipelineProgress";
 import PromptEditor from "./components/PromptEditor";
 import TimelineHeatmap from "./components/TimelineHeatmap";
 import UploadPanel from "./components/UploadPanel";
+import VariantGallery from "./components/VariantGallery";
 import VideoPreview from "./components/VideoPreview";
 
 export default function App() {
   const [jobId, setJobId] = useState<string | null>(null);
   const [status, setStatus] = useState<JobStatus | null>(null);
   const [result, setResult] = useState<JobResult | null>(null);
+  const [activeVariantId, setActiveVariantId] = useState<string | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [resultError, setResultError] = useState<string | null>(null);
   const [loadingResult, setLoadingResult] = useState(false);
@@ -22,37 +24,60 @@ export default function App() {
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [masterAudioApplied, setMasterAudioApplied] = useState(false);
 
-  const applyResult = useCallback((nextResult: JobResult) => {
-    setResult(nextResult);
-    setStatus({ stage: "done", progress: 100, error: null });
-    setResultError(null);
-    setActiveClipId(nextResult.timeline.clips[0]?.clip_id ?? null);
-    setSelectedShotId(nextResult.timeline.clips[0]?.shot_id ?? null);
-    setVersion((current) => current + 1);
-  }, []);
+  const applyResult = useCallback(
+    (nextResult: JobResult, preferredVariantId?: string | null) => {
+      setResult(nextResult);
+      setStatus((prev) => ({
+        stage: "done",
+        progress: 100,
+        error: null,
+        warnings: nextResult.warnings ?? prev?.warnings ?? [],
+      }));
+      setResultError(null);
+
+      const chosenVariant: VariantResult | undefined =
+        nextResult.variants.find((v) => v.variant_id === preferredVariantId) ??
+        nextResult.variants[0];
+
+      const chosenTimeline = chosenVariant?.timeline ?? nextResult.timeline;
+      setActiveVariantId(chosenVariant?.variant_id ?? null);
+      setActiveClipId(chosenTimeline.clips[0]?.clip_id ?? null);
+      setSelectedShotId(chosenTimeline.clips[0]?.shot_id ?? null);
+      setVersion((current) => current + 1);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!jobId || result) return;
 
     let active = true;
     let timer: number | undefined;
+    let consecutiveErrors = 0;
 
     const poll = async () => {
       try {
         const nextStatus = await getStatus(jobId);
         if (!active) return;
 
+        consecutiveErrors = 0;
         setStatus(nextStatus);
         setConnectionError(null);
 
-        if (nextStatus.stage === "error") return;
+        // Immediately stop polling if the job failed so the UI never hangs indefinitely
+        if (nextStatus.stage === "failed" || nextStatus.stage === "error") {
+          return;
+        }
+
         if (nextStatus.stage === "done") {
           setLoadingResult(true);
           try {
             applyResult(await getResult(jobId));
           } catch (error) {
             if (active) {
-              setResultError(error instanceof Error ? error.message : "The finished edit could not be loaded.");
+              setResultError(
+                error instanceof Error ? error.message : "The finished variants could not be loaded.",
+              );
             }
           } finally {
             if (active) setLoadingResult(false);
@@ -63,6 +88,36 @@ export default function App() {
         timer = window.setTimeout(poll, 1500);
       } catch (error) {
         if (!active) return;
+
+        // Stop polling immediately on HTTP 500+ or 404 server errors instead of looping forever
+        if (error instanceof ApiHttpError && (error.status >= 500 || error.status === 404)) {
+          setConnectionError(null);
+          setStatus((prev) => ({
+            stage: "failed",
+            progress: prev?.progress ?? 0,
+            error: error.message,
+            error_stage: prev?.stage ?? "server",
+            error_message: error.message,
+            warnings: prev?.warnings ?? [],
+          }));
+          return;
+        }
+
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          const msg = error instanceof Error ? error.message : "Lost connection to backend.";
+          setConnectionError(null);
+          setStatus((prev) => ({
+            stage: "failed",
+            progress: prev?.progress ?? 0,
+            error: msg,
+            error_stage: prev?.stage ?? "network",
+            error_message: msg,
+            warnings: prev?.warnings ?? [],
+          }));
+          return;
+        }
+
         setConnectionError(
           `${error instanceof Error ? error.message : "Status check failed."} Retrying in a moment…`,
         );
@@ -81,6 +136,7 @@ export default function App() {
     setJobId(null);
     setStatus(null);
     setResult(null);
+    setActiveVariantId(null);
     setConnectionError(null);
     setResultError(null);
     setLoadingResult(false);
@@ -93,6 +149,7 @@ export default function App() {
     setJobId(id);
     setStatus(null);
     setResult(null);
+    setActiveVariantId(null);
     setConnectionError(null);
     setResultError(null);
     setActiveClipId(null);
@@ -105,7 +162,7 @@ export default function App() {
     setLoadingResult(true);
     setResultError(null);
     try {
-      applyResult(await getResult(jobId));
+      applyResult(await getResult(jobId), activeVariantId);
     } catch (error) {
       setResultError(error instanceof Error ? error.message : "The finished edit could not be loaded.");
     } finally {
@@ -113,28 +170,48 @@ export default function App() {
     }
   }
 
+  function handleSelectVariant(variantId: string) {
+    setActiveVariantId(variantId);
+    const chosen = result?.variants.find((v) => v.variant_id === variantId);
+    if (chosen) {
+      setActiveClipId(chosen.timeline.clips[0]?.clip_id ?? null);
+      setSelectedShotId(chosen.timeline.clips[0]?.shot_id ?? null);
+    }
+  }
+
+  const activeVariant: VariantResult | null =
+    result?.variants.find((v) => v.variant_id === activeVariantId) ??
+    result?.variants[0] ??
+    null;
+
+  const activeTimeline = activeVariant?.timeline ?? result?.timeline ?? null;
+  const activeVideoUrl = activeVariant?.video_url ?? result?.video_url ?? null;
+
   function selectShot(shotId: string) {
     setSelectedShotId(shotId);
-    const clip = result?.timeline.clips.find((candidate) => candidate.shot_id === shotId);
+    const clip = activeTimeline?.clips.find((candidate) => candidate.shot_id === shotId);
     if (clip) setActiveClipId(clip.clip_id);
   }
 
   function selectClip(clipId: string) {
     setActiveClipId(clipId);
-    const clip = result?.timeline.clips.find((candidate) => candidate.clip_id === clipId);
+    const clip = activeTimeline?.clips.find((candidate) => candidate.clip_id === clipId);
     if (clip) setSelectedShotId(clip.shot_id);
   }
 
-  const activeClip = result?.timeline.clips.find((clip) => clip.clip_id === activeClipId) ?? null;
+  const activeClip = activeTimeline?.clips.find((clip) => clip.clip_id === activeClipId) ?? null;
+  const isFailed = status?.stage === "failed" || status?.stage === "error";
   const pipelineProgress = status?.stage === "done" ? 100 : status?.progress ?? 0;
-  const pipelineLabel = status?.stage === "error"
-    ? "Failed"
+  const pipelineLabel = isFailed
+    ? `Failed (${status?.error_stage ?? "error"})`
     : status?.stage === "done"
-      ? "Complete"
+      ? `Complete (${result?.variants.length || 1} variants)`
       : status
         ? `${pipelineProgress}% Complete`
         : "Waiting for footage";
-  const outputName = result?.video_url.split("/").pop()?.split("?")[0] ?? "output.mp4";
+  const outputName = activeVariant
+    ? `${activeVariant.variant_id}.mp4`
+    : activeVideoUrl?.split("/").pop()?.split("?")[0] ?? "output.mp4";
 
   return (
     <div className="app-shell">
@@ -145,11 +222,15 @@ export default function App() {
             <span aria-hidden="true">↑</span> Upload
             <span className="button-caret" aria-hidden="true">⌄</span>
           </label>
-          <ExportModal jobId={jobId ?? ""} ready={Boolean(result)} />
+          <ExportModal
+            jobId={jobId ?? ""}
+            variantId={activeVariant?.variant_id ?? null}
+            ready={Boolean(result)}
+          />
         </div>
         <div className="header-spacer" />
         <div className="runtime-readout" aria-label="Session status">
-          <span>GPU: N/A <i /> Audio: {masterAudioApplied ? "Master" : "Source"}</span>
+          <span>Batch: 5 Variants <i /> Audio: {masterAudioApplied ? "Master" : "Source"}</span>
           <span>Pipeline: {pipelineLabel}</span>
         </div>
         <div className="studio-identity">
@@ -159,6 +240,16 @@ export default function App() {
       </header>
 
       <main className="studio-dashboard">
+        {result && result.variants.length > 0 && (
+          <VariantGallery
+            jobId={jobId ?? ""}
+            variants={result.variants}
+            activeVariantId={activeVariant?.variant_id ?? null}
+            version={version}
+            onSelectVariant={handleSelectVariant}
+          />
+        )}
+
         <div className="dashboard-grid">
           <section className="panel presets-panel" aria-labelledby="presets-title">
             <header className="panel-titlebar">
@@ -166,7 +257,7 @@ export default function App() {
             </header>
             <UploadPanel
               onCreated={handleJobCreated}
-              busy={Boolean(jobId && !result && status?.stage !== "error")}
+              busy={Boolean(jobId && !result && !isFailed)}
             />
             <PipelineProgress
               status={status}
@@ -180,17 +271,23 @@ export default function App() {
 
           <section className="panel preview-workspace" aria-label="Edit preview and clips">
             <VideoPreview
-              videoUrl={result?.video_url ?? null}
+              videoUrl={activeVideoUrl}
               version={version}
-              timeline={result?.timeline ?? null}
+              timeline={activeTimeline}
               activeClip={activeClip}
               outputName={outputName}
             />
-            {result && (
+            {result && activeTimeline && (
               <>
-                <PromptEditor jobId={jobId ?? ""} onResult={applyResult} />
+                <PromptEditor
+                  jobId={jobId ?? ""}
+                  variants={result.variants}
+                  activeVariantId={activeVariant?.variant_id ?? null}
+                  onSelectVariant={handleSelectVariant}
+                  onResult={applyResult}
+                />
                 <ClipList
-                  clips={result.timeline.clips}
+                  clips={activeTimeline.clips}
                   shots={result.shots.shots}
                   activeClipId={activeClipId}
                   onSelect={selectClip}
@@ -200,7 +297,7 @@ export default function App() {
           </section>
 
           <DetailsPanel
-            timeline={result?.timeline ?? null}
+            timeline={activeTimeline}
             shots={result?.shots ?? null}
             masterAudioSelected={masterAudioApplied}
           />
@@ -208,7 +305,7 @@ export default function App() {
 
         <TimelineHeatmap
           shots={result?.shots ?? null}
-          timeline={result?.timeline ?? null}
+          timeline={activeTimeline}
           selectedShotId={selectedShotId}
           activeClipId={activeClipId}
           onSelectShot={selectShot}

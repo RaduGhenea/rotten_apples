@@ -1,6 +1,13 @@
-// Mirrors backend/schemas.py. Keep in sync when the (locked) schemas change.
+// Mirrors backend/schemas.py. Keep in sync with Pydantic contracts.
 
-export type TemplateName = "pov_concert_cut" | "kinetic_lyrics";
+export type VariantType = "beat_cut" | "kinetic_lyric" | "long_take_pov";
+
+export type TemplateName =
+  | "pov_concert_cut"
+  | "kinetic_lyrics"
+  | "beat_cut"
+  | "kinetic_lyric"
+  | "long_take_pov";
 
 export type ShotTag =
   | "stage_fire"
@@ -12,7 +19,15 @@ export type ShotTag =
   | "silhouette"
   | "unusable";
 
-export type JobStage = "ingest" | "audio" | "vision" | "director" | "render" | "done" | "error";
+export type JobStage =
+  | "ingest"
+  | "audio"
+  | "vision"
+  | "director"
+  | "render"
+  | "done"
+  | "failed"
+  | "error";
 
 export type ExportFormat = "fcpxml" | "json" | "mp4";
 
@@ -53,6 +68,8 @@ export interface Timeline {
   template: TemplateName;
   aspect_ratio: "9:16";
   ai_disclosure_badge: boolean;
+  style_preset?: string;
+  warning?: string | null;
   audio: { source_file: string; start: number; end: number };
   overlay_hook: { text: string; start: number; end: number; y_pos: number } | null;
   lyrics: { text: string; start: number; end: number }[];
@@ -63,10 +80,27 @@ export interface JobStatus {
   stage: JobStage;
   progress: number;
   error: string | null;
+  error_stage?: string | null;
+  error_message?: string | null;
+  warnings?: string[];
+}
+
+export interface VariantResult {
+  variant_id: string;
+  variant_type: VariantType;
+  label: string;
+  style_preset: string;
+  warning?: string | null;
+  timeline: Timeline;
+  video_url: string;
+  fcpxml_url: string;
+  json_url: string;
 }
 
 export interface JobResult {
   timeline: Timeline;
   shots: ShotsResult;
   video_url: string;
+  variants: VariantResult[];
+  warnings?: string[];
 }

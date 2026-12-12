@@ -1,12 +1,19 @@
-"""FFmpeg 9:16 vertical renderer. Owner: Dev 4.
+"""FFmpeg 9:16 vertical renderer with kinetic .ass word reveal & zero-dropout audio muxing.
 
-Renders a canonical Timeline into {job_dir}/output.mp4 (1080x1920, H.264 + AAC):
-  - Input-seeking per-clip trim from source video + smart 9:16 crop on clip.crop_x
-  - Audio slice from timeline.audio.start -> timeline.audio.end
-  - Template 1 (pov_concert_cut): bold wrapped drawtext overlay hook
-  - Template 2 (kinetic_lyrics): word-by-word reveal .ass subtitles
-  - EU AI Act Art. 9.2: optional bottom-right "AI-Assisted Edit" badge + container metadata
-  - Atomic output swap (temp file + os.replace) and 3-level render fallback for live demos
+Renders a canonical `Timeline` into `{job_dir}/output.mp4` (1080x1920, 30fps, H.264 + AAC):
+  - Never concatenates camera audio from individual clips (`concat=...:v=1:a=0`).
+  - Normalizes every trimmed video segment before concat:
+    `setpts=PTS-STARTPTS,fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920...,setsar=1`
+  - Slices ONE single continuous master audio track matching the exact summed clip duration
+    (`total_duration`), clamping `audio_start` so `audio_start + total_duration <= track_duration`,
+    and applying sample-accurate `atrim -> asetpts -> aresample=48000:async=1:first_pts=0 -> afade`
+    encoded as `-c:a aac -b:a 192k -ar 48000 -ac 2 -shortest`.
+  - Kinetic Lyric Reveal (`kinetic_lyric` / `kinetic_lyrics`): writes `lyrics.ass` with two distinct
+    typography presets (`cyan_pop` lower-third progressive word reveal vs. `gold_center` centered
+    karaoke phrase highlight) synced to `faster-whisper` millisecond word timestamps (with character-
+    weighted beat fallback for instrumental slices) and burns via FFmpeg `ass=` filter.
+  - Beat-Cut POV & Long-Take POV: wrapped centered `drawtext` hook/quote overlay.
+  - EU AI Act Art. 9.2: `"AI-Assisted Edit"` visual badge + MP4 container metadata.
 """
 
 from __future__ import annotations
@@ -27,9 +34,9 @@ log = logging.getLogger("clipper.renderer")
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 TARGET_FPS = 30
-HOOK_WRAP_CHARS = 28
-AUDIO_FADE_IN_SEC = 0.12
-AUDIO_FADE_OUT_SEC = 0.20
+HOOK_WRAP_CHARS = 26
+AUDIO_FADE_IN_SEC = 0.05
+AUDIO_FADE_OUT_SEC = 0.10
 
 _BUNDLED_FONT = Path(__file__).resolve().parent.parent / "assets" / "font.ttf"
 
@@ -53,6 +60,16 @@ def _find_bold_font() -> str | None:
     return None
 
 
+def _search_roots(job_path: Path) -> tuple[Path, ...]:
+    """Search `job_path` first, then parent job workspace if rendering inside `variants/{id}/`."""
+    roots = [job_path]
+    if job_path.parent.name == "variants":
+        roots.append(job_path.parent.parent)
+    elif job_path.parent.is_dir():
+        roots.append(job_path.parent)
+    return tuple(roots)
+
+
 def _escape_filter_path(path: Path) -> str:
     """Escape a filesystem path for use inside an FFmpeg filter option value."""
     s = str(path.resolve()).replace("\\", "/")
@@ -64,17 +81,20 @@ def _escape_filter_path(path: Path) -> str:
 
 
 def _resolve_media_path(job_path: Path, filename: str, fallbacks: tuple[str, ...] = ()) -> Path:
-    """Resolve a media path relative to job_dir with safe fallbacks."""
+    """Resolve a media path relative to `job_dir` (or parent workspace) with safe fallbacks."""
     candidate = Path(filename)
     if candidate.is_absolute() and candidate.is_file():
         return candidate
-    in_job = job_path / filename
-    if in_job.is_file():
-        return in_job
+    roots = _search_roots(job_path)
+    for root in roots:
+        in_dir = root / filename
+        if in_dir.is_file():
+            return in_dir
     for fb in fallbacks:
-        fb_path = job_path / fb
-        if fb_path.is_file():
-            return fb_path
+        for root in roots:
+            fb_path = root / fb
+            if fb_path.is_file():
+                return fb_path
     raise FileNotFoundError(f"Media file '{filename}' not found in {job_path}")
 
 
@@ -101,15 +121,16 @@ def _probe_duration(media_path: Path) -> float | None:
 
 
 def _find_master_audio(job_path: Path) -> Path | None:
-    """Return an uploaded master_audio.* file in job_path if present."""
-    for p in sorted(job_path.glob("master_audio.*")):
-        if p.is_file():
-            return p
+    """Return an uploaded `master_audio.*` file in `job_path` (or parent job dir) if present."""
+    for root in _search_roots(job_path):
+        for p in sorted(root.glob("master_audio.*")):
+            if p.is_file():
+                return p
     return None
 
 
 def _has_audio_stream(media_path: Path) -> bool:
-    """Check via ffprobe whether media_path contains at least one audio stream."""
+    """Check via ffprobe whether `media_path` contains at least one audio stream."""
     cmd = [
         "ffprobe",
         "-v",
@@ -130,7 +151,7 @@ def _has_audio_stream(media_path: Path) -> bool:
 
 
 def _format_ass_time(seconds: float) -> str:
-    """Format seconds as ASS timestamp H:MM:SS.cs (centiseconds)."""
+    """Format seconds as ASS timestamp `H:MM:SS.cs` (exact centiseconds)."""
     clamped = max(0.0, seconds)
     total_cs = round(clamped * 100)
     cs = total_cs % 100
@@ -153,9 +174,14 @@ def _norm_token(word: str) -> str:
 
 
 def _load_whisper_words(job_path: Path, audio_start: float) -> list[tuple[str, float, float]]:
-    """Load word timestamps from audio_analysis.json, shifted relative to audio_start."""
-    analysis_path = job_path / "audio_analysis.json"
-    if not analysis_path.is_file():
+    """Load word timestamps from `audio_analysis.json`, shifted relative to `audio_start`."""
+    analysis_path: Path | None = None
+    for root in _search_roots(job_path):
+        cand = root / "audio_analysis.json"
+        if cand.is_file():
+            analysis_path = cand
+            break
+    if analysis_path is None:
         return []
     try:
         data = json.loads(analysis_path.read_text(encoding="utf-8"))
@@ -183,18 +209,13 @@ def _word_timings_for_line(
     words: list[str],
     whisper_words: list[tuple[str, float, float]],
 ) -> list[tuple[float, float]]:
-    """Return per-word (start, end) intervals for a LyricLine.
-
-    Uses real Whisper word timestamps from audio_analysis.json when they align with
-    the line's words; otherwise falls back to character-length weighted timing.
-    """
+    """Return contiguous per-word `(start, end)` reveal intervals for a `LyricLine`."""
     if whisper_words:
         window = [
             (w, s, e)
             for (w, s, e) in whisper_words
-            if (line.start - 0.15) <= (s + e) / 2 <= (line.end + 0.15)
+            if (line.start - 0.2) <= (s + e) / 2 <= (line.end + 0.2)
         ]
-        # Greedy forward token match inside the line's time window.
         matched: list[tuple[float, float]] = []
         w_idx = 0
         for token in words:
@@ -209,16 +230,19 @@ def _word_timings_for_line(
                 break
 
         if len(matched) == len(words):
-            # Convert into contiguous reveal steps so the line never flickers between words.
             steps: list[tuple[float, float]] = []
             for idx, (s, _e) in enumerate(matched):
                 step_start = line.start if idx == 0 else max(steps[-1][0] + 0.01, s)
                 next_start = matched[idx + 1][0] if idx + 1 < len(matched) else line.end
-                step_end = line.end if idx == len(matched) - 1 else min(line.end, max(step_start + 0.01, next_start))
+                step_end = (
+                    line.end
+                    if idx == len(matched) - 1
+                    else min(line.end, max(step_start + 0.01, next_start))
+                )
                 steps.append((step_start, step_end))
             return steps
 
-    # Fallback: weight each word's reveal time by character count.
+    # Beat/character-weighted fallback (also powers instrumental kinetic hook phrases)
     duration = line.end - line.start
     weights = [max(len(w), 1) for w in words]
     total_weight = sum(weights)
@@ -233,20 +257,46 @@ def _word_timings_for_line(
     return steps
 
 
-def _write_kinetic_lyrics_ass(
+def write_kinetic_lyrics_ass(
     lyrics: list[LyricLine],
     ass_path: Path,
     whisper_words: list[tuple[str, float, float]] | None = None,
+    style_preset: str = "cyan_pop",
 ) -> None:
-    """Generate an ASS subtitle file with progressive word-by-word reveal."""
+    """Generate a 1080x1920 ASS subtitle file with kinetic word-by-word reveal.
+
+    Supports two distinct presets so Kinetic Variant #1 and Kinetic Variant #2 look visibly different:
+      - `cyan_pop`: lower-third TikTok safe-zone (`Alignment=2, MarginV=440`), progressive word
+        accumulation with electric cyan active-word pop (`&H00FFE500&` BGR) + 108% scale accent.
+      - `gold_center`: centered mid-screen (`Alignment=5, MarginV=0`), uppercase full-phrase karaoke
+        layout where spoken words light up warm gold (`&H0000D4FF&` BGR) and upcoming words sit
+        translucent white until spoken.
+    """
     font_name = "Liberation Sans" if Path(_FONT_CANDIDATES[0]).is_file() else "DejaVu Sans"
+    is_gold_center = style_preset == "gold_center"
+
+    if is_gold_center:
+        # Alignment=5 (middle-center), 76pt bold, 5px black outline, 2px drop shadow, 95px side margins
+        style_line = (
+            f"Style: Kinetic,{font_name},76,&H00FFFFFF,&H0000D4FF,"
+            "&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,5,2,5,95,95,0,1"
+        )
+        accent_bgr = "&H0000D4FF&"  # gold RGB(255, 212, 0)
+    else:
+        # Alignment=2 (bottom-center safe zone), MarginV=440, 72pt bold, 5px black outline
+        style_line = (
+            f"Style: Kinetic,{font_name},72,&H00FFFFFF,&H00FFE500,"
+            "&H00000000,&H88000000,-1,0,0,0,100,100,0,0,1,5,2,2,90,90,440,1"
+        )
+        accent_bgr = "&H00FFE500&"  # electric cyan RGB(0, 229, 255)
+
     header = "\n".join(
         [
             "[Script Info]",
             "ScriptType: v4.00+",
             f"PlayResX: {TARGET_WIDTH}",
             f"PlayResY: {TARGET_HEIGHT}",
-            "WrapStyle: 2",
+            "WrapStyle: 0",
             "ScaledBorderAndShadow: yes",
             "",
             "[V4+ Styles]",
@@ -256,10 +306,7 @@ def _write_kinetic_lyrics_ass(
                 "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
                 "Alignment, MarginL, MarginR, MarginV, Encoding"
             ),
-            (
-                f"Style: Kinetic,{font_name},70,&H00FFFFFF,&H0000E5FF,"
-                "&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,70,70,460,1"
-            ),
+            style_line,
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -269,29 +316,36 @@ def _write_kinetic_lyrics_ass(
     events: list[str] = []
     w_words = whisper_words or []
     for line in lyrics:
-        text = line.text.strip()
-        if not text or line.end <= line.start:
+        raw_text = line.text.strip()
+        if not raw_text or line.end <= line.start:
             continue
-
+        text = raw_text.upper() if is_gold_center else raw_text
         words = text.split()
-        if len(words) == 1:
-            events.append(
-                f"Dialogue: 0,{_format_ass_time(line.start)},{_format_ass_time(line.end)},"
-                f"Kinetic,,0,0,0,,{_escape_ass_text(words[0])}"
-            )
-            continue
-
         timings = _word_timings_for_line(line, words, w_words)
+
         for idx, (step_start, step_end) in enumerate(timings):
             if step_end <= step_start:
                 continue
 
-            prior = " ".join(_escape_ass_text(w) for w in words[:idx])
-            current = _escape_ass_text(words[idx])
-            if prior:
-                display = f"{prior} {{\\c&H0000E5FF&}}{current}{{\\c&H00FFFFFF&}}"
+            if is_gold_center:
+                # Full centered phrase visible; spoken words solid white, active word gold pop,
+                # upcoming words subtle translucent white.
+                parts: list[str] = []
+                for w_i, tok in enumerate(words):
+                    esc = _escape_ass_text(tok)
+                    if w_i < idx:
+                        parts.append(f"{{\\1a&H00&\\c&H00FFFFFF&\\fscx100\\fscy100}}{esc}")
+                    elif w_i == idx:
+                        parts.append(f"{{\\1a&H00&\\c{accent_bgr}\\fscx108\\fscy108}}{esc}{{\\fscx100\\fscy100}}")
+                    else:
+                        parts.append(f"{{\\1a&H88&\\c&H00FFFFFF&\\fscx100\\fscy100}}{esc}")
+                display = " ".join(parts)
             else:
-                display = f"{{\\c&H0000E5FF&}}{current}{{\\c&H00FFFFFF&}}"
+                # Progressive word accumulation: words appear as they are sung, active word pops cyan
+                prior = " ".join(_escape_ass_text(w) for w in words[:idx])
+                current = _escape_ass_text(words[idx])
+                active_tok = f"{{\\c{accent_bgr}\\fscx108\\fscy108}}{current}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                display = f"{prior} {active_tok}" if prior else active_tok
 
             events.append(
                 f"Dialogue: 0,{_format_ass_time(step_start)},{_format_ass_time(step_end)},"
@@ -301,18 +355,18 @@ def _write_kinetic_lyrics_ass(
     ass_path.write_text(header + "\n" + "\n".join(events) + "\n", encoding="utf-8")
 
 
-def _build_hook_filters(hook: OverlayHook, job_path: Path, font_path: str | None) -> list[str]:
-    """Write wrapped hook lines to disk and return per-line drawtext filters.
+# Backwards-compatible alias
+_write_kinetic_lyrics_ass = write_kinetic_lyrics_ass
 
-    Rendering one drawtext per line guarantees centered alignment across all FFmpeg
-    versions and prevents HarfBuzz/FreeType from drawing a tofu box for '\\n'.
-    """
+
+def _build_hook_filters(hook: OverlayHook, job_path: Path, font_path: str | None) -> list[str]:
+    """Write wrapped hook lines to disk and return per-line centered `drawtext` filters."""
     lines = [ln for ln in textwrap.wrap(hook.text.strip(), width=HOOK_WRAP_CHARS) if ln]
     if not lines:
         return []
 
     font_size = 54
-    line_step = 66
+    line_step = 68
     enable_expr = f"between(t,{max(0.0, hook.start):.3f},{max(hook.start, hook.end):.3f})"
     font_opt = f"fontfile='{_escape_filter_path(Path(font_path))}'" if font_path else "font=Sans"
 
@@ -326,8 +380,11 @@ def _build_hook_filters(hook: OverlayHook, job_path: Path, font_path: str | None
             f"textfile='{_escape_filter_path(hook_file)}'",
             f"fontsize={font_size}",
             "fontcolor=white",
-            "borderw=3",
+            "borderw=4",
             "bordercolor=black",
+            "shadowcolor=black@0.65",
+            "shadowx=2",
+            "shadowy=2",
             "x=(w-text_w)/2",
             f"y=h*{hook.y_pos:.4f}+{y_offset}",
             f"enable='{enable_expr}'",
@@ -354,6 +411,10 @@ def _build_ai_badge_filter(font_path: str | None) -> str:
     return "drawtext=" + ":".join(parts)
 
 
+def _is_kinetic_template(template: str) -> bool:
+    return template in ("kinetic_lyrics", "kinetic_lyric")
+
+
 def _build_render_command(
     timeline: Timeline,
     clips: list[Clip],
@@ -362,14 +423,7 @@ def _build_render_command(
     level: str,
     duration_cache: dict[Path, float | None],
 ) -> list[str]:
-    """Build the FFmpeg command for one render attempt.
-
-    Levels (tried in order by render_timeline):
-      - "full":       smart crop on crop_x + hook/lyrics + visible AI badge + faded audio
-      - "no_text":    smart crop + faded audio, no text overlays (badge kept as metadata)
-      - "plain":      simplest centre fill-crop + raw audio, no overlays
-      - "video_only": simplest centre fill-crop, silent (-an), last-resort safety net
-    """
+    """Build the FFmpeg command for one render attempt."""
     font_path = _find_bold_font() if level == "full" else None
 
     def get_duration(p: Path) -> float | None:
@@ -377,7 +431,6 @@ def _build_render_command(
             duration_cache[p] = _probe_duration(p)
         return duration_cache[p]
 
-    # Clamp clips against real source duration so out-of-range timestamps never produce 0-frame inputs.
     resolved_clips: list[tuple[Clip, Path, float, float]] = []
     for clip in clips:
         clip_src = _resolve_media_path(job_path, clip.source_file, fallbacks=("source.mp4",))
@@ -401,40 +454,42 @@ def _build_render_command(
             resolved_clips.append((clip, clip_src, in_sec, out_sec - in_sec))
 
     if not resolved_clips:
-        # Last-resort guard: if every clip was out of bounds (e.g. mock fixture on a short clip),
-        # take the opening slice of the first clip's source so the pipeline still produces a video.
         fallback_src = _resolve_media_path(job_path, clips[0].source_file, fallbacks=("source.mp4",))
         src_dur = get_duration(fallback_src) or 5.0
         log.warning("All clips out of source bounds; falling back to 0.0..%.2fs.", min(src_dur, 8.0))
         resolved_clips.append((clips[0], fallback_src, 0.0, max(0.5, min(src_dur, 8.0))))
 
-    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
     total_video_dur = 0.0
 
+    # Video inputs ONLY: source clip audio is never mapped or concatenated.
+    # `-threads 2` per input prevents 9x16 4K reference-frame buffers from spiking >8 GB RAM on laptops.
     for idx, (clip, clip_src, in_sec, duration) in enumerate(resolved_clips):
         total_video_dur += duration
-        cmd.extend(["-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
+        cmd.extend(["-threads", "2", "-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
 
         if level in ("plain", "video_only"):
-            geom = (
-                f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
-                f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
-            )
+            crop_expr = f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
         else:
             crop_x = min(1.0, max(0.0, clip.crop_x))
-            # Safe 9:16 crop for both landscape (iw/ih >= 9/16) and already-vertical sources.
-            geom = (
-                "crop="
-                "w='min(iw,ih*9/16)':"
-                "h='min(ih,iw*16/9)':"
-                f"x='max(0,min(iw-min(iw,ih*9/16),iw*{crop_x:.4f}-min(iw,ih*9/16)/2))':"
-                "y='(ih-min(ih,iw*16/9))/2',"
-                f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos"
+            half_w = TARGET_WIDTH // 2
+            crop_expr = (
+                f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:"
+                f"x='max(0,min(iw-{TARGET_WIDTH},iw*{crop_x:.4f}-{half_w}))':"
+                f"y='(ih-{TARGET_HEIGHT})/2'"
             )
+
+        # Normalize timestamps, constant 30fps, 1080x1920 fill-scale + crop, and SAR=1 before concat
         filter_parts.append(
-            f"[{idx}:v]{geom},fps={TARGET_FPS},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
+            f"[{idx}:v]"
+            f"setpts=PTS-STARTPTS,"
+            f"fps={TARGET_FPS},"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"{crop_expr},"
+            f"setsar=1,"
+            f"format=yuv420p[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
 
@@ -448,10 +503,15 @@ def _build_render_command(
     if level == "full":
         for stale in job_path.glob("hook_*.txt"):
             stale.unlink(missing_ok=True)
-        if timeline.template == "kinetic_lyrics" and timeline.lyrics:
+        if _is_kinetic_template(timeline.template) and timeline.lyrics:
             ass_path = job_path / "lyrics.ass"
             whisper_words = _load_whisper_words(job_path, timeline.audio.start)
-            _write_kinetic_lyrics_ass(timeline.lyrics, ass_path, whisper_words=whisper_words)
+            write_kinetic_lyrics_ass(
+                timeline.lyrics,
+                ass_path,
+                whisper_words=whisper_words,
+                style_preset=timeline.style_preset,
+            )
             overlay_filters.append(f"ass='{_escape_filter_path(ass_path)}'")
         if timeline.overlay_hook and timeline.overlay_hook.text.strip():
             overlay_filters.extend(_build_hook_filters(timeline.overlay_hook, job_path, font_path))
@@ -464,17 +524,15 @@ def _build_render_command(
     else:
         final_v = f"[{current_v}]"
 
-    # Audio slice with short fade-in/out to prevent clicks at cut boundaries.
+    # Single continuous master audio slice matching `total_video_dur` with sample-accurate `atrim`.
     audio_map: str | None = None
-    audio_dur = max(0.0, timeline.audio.end - timeline.audio.start)
-    if level != "video_only" and audio_dur > 0:
+    if level != "video_only" and total_video_dur > 0.05:
         master_audio = _find_master_audio(job_path)
         audio_src: Path | None = None
         if timeline.audio.source_file == "audio.wav" and master_audio is not None:
-            # Prefer full-quality uploaded master track over Dev 1's 22kHz mono analysis WAV.
             audio_src = master_audio
         else:
-            fallbacks = ((master_audio.name,) if master_audio else ()) + ("audio.wav", "source.mp4")
+            fallbacks = ((master_audio.name,) if master_audio else ()) + ("source.mp4", "audio.wav")
             try:
                 audio_src = _resolve_media_path(job_path, timeline.audio.source_file, fallbacks=fallbacks)
             except FileNotFoundError:
@@ -485,31 +543,38 @@ def _build_render_command(
         if audio_src is not None and _has_audio_stream(audio_src):
             audio_start = max(0.0, timeline.audio.start)
             audio_src_dur = get_duration(audio_src)
-            if audio_src_dur is not None:
-                if audio_start >= audio_src_dur - 0.1:
-                    log.warning(
-                        "audio.start=%.2fs exceeds audio duration %.2fs; clamping to 0.0s.",
-                        audio_start, audio_src_dur,
-                    )
+            if audio_src_dur is not None and audio_src_dur > 0:
+                if total_video_dur >= audio_src_dur:
                     audio_start = 0.0
-                avail_audio = max(0.0, audio_src_dur - audio_start)
-                slice_dur = min(audio_dur, total_video_dur, avail_audio)
-            else:
-                slice_dur = min(audio_dur, total_video_dur)
-
-            if slice_dur >= 0.1:
-                audio_input_idx = len(resolved_clips)
-                cmd.extend(["-ss", f"{audio_start:.4f}", "-t", f"{slice_dur:.4f}", "-i", str(audio_src)])
-                if level != "plain" and slice_dur > (AUDIO_FADE_IN_SEC + AUDIO_FADE_OUT_SEC + 0.1):
-                    fade_out_start = max(0.0, slice_dur - AUDIO_FADE_OUT_SEC)
-                    filter_parts.append(
-                        f"[{audio_input_idx}:a:0]"
-                        f"afade=t=in:st=0:d={AUDIO_FADE_IN_SEC:.3f},"
-                        f"afade=t=out:st={fade_out_start:.3f}:d={AUDIO_FADE_OUT_SEC:.3f}[aout]"
-                    )
-                    audio_map = "[aout]"
+                    slice_dur = audio_src_dur
                 else:
-                    audio_map = f"{audio_input_idx}:a:0"
+                    # Clamp audio_start so audio_start + total_video_dur <= track_duration (no trailing silence)
+                    if audio_start + total_video_dur > audio_src_dur:
+                        clamped = max(0.0, audio_src_dur - total_video_dur)
+                        log.warning(
+                            "Clamping audio_start from %.2fs to %.2fs so %.2fs audio fits track duration %.2fs.",
+                            audio_start, clamped, total_video_dur, audio_src_dur,
+                        )
+                        audio_start = clamped
+                    slice_dur = total_video_dur
+            else:
+                slice_dur = total_video_dur
+
+            if slice_dur >= 0.05:
+                audio_input_idx = len(resolved_clips)
+                cmd.extend(["-i", str(audio_src)])
+                fade_in = min(AUDIO_FADE_IN_SEC, slice_dur * 0.25)
+                fade_out = min(AUDIO_FADE_OUT_SEC, slice_dur * 0.25)
+                fade_out_st = max(0.0, slice_dur - fade_out)
+                filter_parts.append(
+                    f"[{audio_input_idx}:a:0]"
+                    f"atrim=start={audio_start:.4f}:duration={slice_dur:.4f},"
+                    f"asetpts=PTS-STARTPTS,"
+                    f"aresample=48000:async=1:first_pts=0,"
+                    f"afade=t=in:st=0:d={fade_in:.3f},"
+                    f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f}[aout]"
+                )
+                audio_map = "[aout]"
         elif audio_src is not None:
             log.warning("Audio source %s has no audio stream; rendering silent video.", audio_src)
 
@@ -522,11 +587,10 @@ def _build_render_command(
     cmd.extend(
         [
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", "-shortest",
+            "-r", str(TARGET_FPS), "-movflags", "+faststart", "-shortest",
         ]
     )
     if timeline.ai_disclosure_badge:
-        # Container metadata is kept at every level, so the EU AI Act tag survives fallbacks.
         cmd.extend(
             [
                 "-metadata", "comment=AI-Assisted Edit",
@@ -538,7 +602,7 @@ def _build_render_command(
 
 
 def _check_timeline_drift(clips: list[Clip]) -> None:
-    """Warn if clip timeline_start/timeline_end has gaps, overlaps, or duration drift."""
+    """Warn if clip `timeline_start`/`timeline_end` has gaps, overlaps, or duration drift."""
     cursor = 0.0
     for clip in clips:
         src_dur = clip.out_sec - clip.in_sec
@@ -560,13 +624,7 @@ RENDER_LEVELS = ("full", "no_text", "plain", "video_only")
 
 
 def render_timeline(timeline: Timeline, job_dir: str) -> str:
-    """Render {job_dir}/output.mp4 from a canonical Timeline and return its path.
-
-    - Renders into a unique temp file, then os.replace()s it onto output.mp4, so readers
-      only ever see the previous complete video or the new complete video.
-    - On failure, retries with progressively simpler renders (see _build_render_command).
-      Only raises if every level fails; the previous output.mp4 is left untouched.
-    """
+    """Render `{job_dir}/output.mp4` from a canonical `Timeline` and return its path."""
     job_path = Path(job_dir)
     job_path.mkdir(parents=True, exist_ok=True)
     output_path = job_path / "output.mp4"
@@ -589,11 +647,11 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
                 raise RuntimeError(f"ffmpeg exit {proc.returncode}: {proc.stderr.strip()}")
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                 raise RuntimeError("ffmpeg produced no output")
-            os.replace(tmp_path, output_path)  # atomic on the same filesystem
+            os.replace(tmp_path, output_path)
             if level != "full":
                 log.warning("Rendered with fallback level '%s' (earlier attempts failed).", level)
             return str(output_path)
-        except Exception as exc:  # noqa: BLE001 - every failure should trigger the next fallback
+        except Exception as exc:  # noqa: BLE001
             log.error("Render attempt '%s' failed: %s", level, exc)
             errors.append(f"[{level}] {exc}")
         finally:

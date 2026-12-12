@@ -1,4 +1,4 @@
-# Python 3.11 or 3.12 (librosa/numba wheels lag behind newer Pythons)
+# Python 3.11 or 3.12 recommended (pure-NumPy fallbacks included for newer Pythons)
 fastapi>=0.115
 uvicorn[standard]>=0.30
 pydantic>=2.7
@@ -6,7 +6,7 @@ python-multipart>=0.0.9
 python-dotenv>=1.0
 
 # Media & audio (Dev 1, Dev 2)
-scenedetect[opencv-headless]>=0.6.4
+scenedetect>=0.6.4
 opencv-python-headless>=4.9
 librosa>=0.10.2
 soundfile>=0.12

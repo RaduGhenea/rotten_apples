@@ -1,13 +1,19 @@
 import { useState, type FormEvent } from "react";
 import { reedit } from "../api/client";
-import type { JobResult } from "../api/types";
+import type { JobResult, VariantResult } from "../api/types";
 
 export default function PromptEditor({
   jobId,
+  variants,
+  activeVariantId,
+  onSelectVariant,
   onResult,
 }: {
   jobId: string;
-  onResult: (result: JobResult) => void;
+  variants: VariantResult[];
+  activeVariantId: string | null;
+  onSelectVariant: (variantId: string) => void;
+  onResult: (result: JobResult, mutatedVariantId?: string | null) => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -21,7 +27,8 @@ export default function PromptEditor({
     setSubmitting(true);
     setError(null);
     try {
-      onResult(await reedit(jobId, instruction));
+      const updated = await reedit(jobId, instruction, activeVariantId);
+      onResult(updated, activeVariantId);
       setPrompt("");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "The edit could not be updated.");
@@ -32,16 +39,33 @@ export default function PromptEditor({
 
   return (
     <form className="refine-section" onSubmit={submit}>
-      <label className="section-title-row" htmlFor="reedit-prompt">
-        <span className="subsection-title">REFINE</span>
-      </label>
+      <div className="section-title-row refine-header-row">
+        <label className="subsection-title" htmlFor="reedit-prompt">
+          REFINE VARIANT
+        </label>
+        {variants.length > 0 && (
+          <select
+            className="variant-select"
+            aria-label="Target variant for prompt re-edit"
+            value={activeVariantId ?? variants[0]?.variant_id ?? ""}
+            onChange={(e) => onSelectVariant(e.target.value)}
+            disabled={submitting}
+          >
+            {variants.map((v) => (
+              <option key={v.variant_id} value={v.variant_id}>
+                {v.label}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
       <div className="refine-controls">
         <textarea
           className="refine-input"
           id="reedit-prompt"
           name="prompt"
           autoComplete="off"
-          placeholder="Describe the changes you want in this cut."
+          placeholder='e.g. "faster cuts, more crowd shots" or "change caption to best night ever"'
           rows={2}
           value={prompt}
           onChange={(event) => setPrompt(event.target.value)}
@@ -52,7 +76,7 @@ export default function PromptEditor({
         </button>
       </div>
       {error && <p className="inline-notice inline-notice--error" role="alert">{error}</p>}
-      {submitting && <p className="refine-status" role="status">Applying changes and rendering…</p>}
+      {submitting && <p className="refine-status" role="status">Mutating timeline and re-rendering variant…</p>}
     </form>
   );
 }
