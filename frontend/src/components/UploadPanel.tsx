@@ -1,23 +1,19 @@
 import { useState, type DragEvent, type FormEvent } from "react";
-import { createJob } from "../api/client";
-import type { TemplateName } from "../api/types";
+import { createBatch, createJob } from "../api/client";
+import { stylePresets } from "../api/styles";
+import type { StylePreset } from "../api/types";
 
-const templateOptions: {
-  value: TemplateName;
-  name: string;
-  description: string;
-}[] = [
-  {
-    value: "pov_concert_cut",
-    name: "POV Concert",
-    description: "9:16 Vertical - High-energy edit, crowd cuts, stage fire tracking",
-  },
-  {
-    value: "kinetic_lyrics",
-    name: "Kinetic Lyric Reveal",
-    description: "9:16 Vertical - Trail-tracked typography, rhythm-locked cuts",
-  },
-];
+export interface CreatedBatch {
+  batchId: string;
+  jobIds: string[];
+  selectedStyles: StylePreset[];
+  hasMasterAudio: boolean;
+}
+
+const legacyTemplateByStyle: Partial<Record<StylePreset, "pov_concert_cut" | "kinetic_lyrics">> = {
+  pov_front_row: "pov_concert_cut",
+  kinetic_lyric_drop: "kinetic_lyrics",
+};
 
 function isVideo(file: File) {
   return file.type.startsWith("video/") || /\.(mp4|mov|m4v|webm|mkv)$/i.test(file.name);
@@ -36,17 +32,19 @@ export default function UploadPanel({
   onCreated,
   busy = false,
 }: {
-  onCreated: (jobId: string, hasMasterAudio: boolean) => void;
+  onCreated: (batch: CreatedBatch) => void;
   busy?: boolean;
 }) {
   const [video, setVideo] = useState<File | null>(null);
   const [audio, setAudio] = useState<File | null>(null);
-  const [template, setTemplate] = useState<TemplateName>("pov_concert_cut");
+  const [selectedStyle, setSelectedStyle] = useState<StylePreset | null>("pov_front_row");
+  const [clipCount, setClipCount] = useState(1);
   const [prompt, setPrompt] = useState("");
   const [lyrics, setLyrics] = useState("");
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const selectedStyles = selectedStyle ? [selectedStyle] : [];
 
   function acceptVideo(file: File | undefined) {
     if (!file) return;
@@ -82,19 +80,48 @@ export default function UploadPanel({
       setError("Choose a video file to start an edit.");
       return;
     }
+    if (!selectedStyle) {
+      setError("Choose one style preset to continue.");
+      return;
+    }
     if (submitting) return;
 
     setSubmitting(true);
     setError(null);
     try {
-      const { job_id } = await createJob({
-        video,
-        audio,
-        template,
-        artistPrompt: prompt.trim(),
-        lyrics: template === "kinetic_lyrics" ? lyrics.trim() : "",
-      });
-      onCreated(job_id, Boolean(audio));
+      const legacyTemplate = clipCount === 1
+        ? legacyTemplateByStyle[selectedStyle]
+        : undefined;
+      if (legacyTemplate) {
+        const { job_id } = await createJob({
+          video,
+          audio,
+          template: legacyTemplate,
+          artistPrompt: prompt.trim(),
+          lyrics: lyrics.trim(),
+        });
+        onCreated({
+          batchId: job_id,
+          jobIds: [job_id],
+          selectedStyles,
+          hasMasterAudio: Boolean(audio),
+        });
+      } else {
+        const batch = await createBatch({
+          video,
+          audio,
+          stylePresets: selectedStyles,
+          clipCount,
+          artistPrompt: prompt.trim(),
+        });
+        if (!batch.job_ids.length) throw new Error("The batch did not return any clip jobs.");
+        onCreated({
+          batchId: batch.batch_id,
+          jobIds: batch.job_ids,
+          selectedStyles,
+          hasMasterAudio: Boolean(audio),
+        });
+      }
       setSubmitting(false);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "The upload could not be started.");
@@ -131,28 +158,47 @@ export default function UploadPanel({
         </span>
       </div>
 
-      <div className="preset-options">
-        {templateOptions.map((option) => (
-          <label
-            className={`preset-option${template === option.value ? " is-selected" : ""}`}
-            key={option.value}
-          >
-            <input
-              className="visually-hidden"
-              type="radio"
-              name="template"
-              value={option.value}
-              checked={template === option.value}
-              onChange={() => setTemplate(option.value)}
-            />
-            <span className="preset-copy">
-              <strong>{option.name}</strong>
-              <small>{option.description}</small>
-            </span>
-            <span className="preset-radio" aria-hidden="true" />
-          </label>
-        ))}
+      <div className="style-picker">
+        <div className="style-picker-heading">
+          <span className="field-label">STYLE PRESETS</span>
+          <small>{selectedStyle ? "1 selected · click again to clear" : "None selected"}</small>
+        </div>
+        <div className="style-grid" role="group" aria-label="Select one style preset; click again to clear">
+          {stylePresets.map((style) => {
+            const selected = selectedStyle === style.id;
+            return (
+              <button
+                className={`style-option${selected ? " is-selected" : ""}`}
+                key={style.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setSelectedStyle((current) => current === style.id ? null : style.id)}
+              >
+                <span className="style-option-name">{style.name}</span>
+                <span className="style-option-vibe">{style.vibe}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      <label className="clip-count-control" htmlFor="clip-count">
+        <span className="clip-count-label">
+          <span className="field-label">CLIPS TO GENERATE</span>
+          <output htmlFor="clip-count">{clipCount}</output>
+        </span>
+        <input
+          id="clip-count"
+          type="range"
+          min={1}
+          max={5}
+          step={1}
+          value={clipCount}
+          aria-valuetext={`${clipCount} ${clipCount === 1 ? "clip" : "clips"}`}
+          onChange={(event) => setClipCount(Number(event.target.value))}
+        />
+        <span className="range-labels" aria-hidden="true"><span>1</span><span>5</span></span>
+      </label>
 
       <label className="field-label" htmlFor="artist-focus">PROMPT</label>
       <textarea
@@ -166,21 +212,18 @@ export default function UploadPanel({
         onChange={(event) => setPrompt(event.target.value)}
       />
 
-      {template === "kinetic_lyrics" && (
-        <>
-          <label className="field-label" htmlFor="song-lyrics">LYRICS (OPTIONAL)</label>
-          <textarea
-            className="focus-input artist-prompt"
-            id="song-lyrics"
-            name="lyrics"
-            autoComplete="off"
-            placeholder="Paste the song lyrics for accurate timing (recommended for non-English songs)."
-            rows={4}
-            value={lyrics}
-            onChange={(event) => setLyrics(event.target.value)}
-          />
-        </>
-      )}
+      {/* Every job renders the two kinetic lyric variants, so lyrics help whatever style is picked. */}
+      <label className="field-label" htmlFor="song-lyrics">LYRICS (OPTIONAL)</label>
+      <textarea
+        className="focus-input artist-prompt"
+        id="song-lyrics"
+        name="lyrics"
+        autoComplete="off"
+        placeholder="Paste the song lyrics for accurate lyric videos (recommended for non-English songs)."
+        rows={4}
+        value={lyrics}
+        onChange={(event) => setLyrics(event.target.value)}
+      />
 
       <div className="audio-picker-row">
         <label className="audio-picker" htmlFor="audio-upload">
@@ -207,7 +250,15 @@ export default function UploadPanel({
 
       <div className="upload-submit-row">
         <button className="render-button" type="submit" disabled={submitting || busy}>
-          <span>{submitting ? "Uploading…" : busy ? "Rendering…" : "Start render"}</span>
+          <span>
+            {submitting
+              ? "Uploading…"
+              : busy
+                ? "Rendering…"
+                : clipCount > 1
+                  ? `Generate ${clipCount} clips`
+                  : "Start render"}
+          </span>
           <span aria-hidden="true">↗</span>
         </button>
       </div>

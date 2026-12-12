@@ -1,6 +1,17 @@
 // Mirrors backend/schemas.py. Keep in sync when the (locked) schemas change.
 
 export type TemplateName = "pov_concert_cut" | "kinetic_lyrics";
+export type StylePreset =
+  | "pov_front_row"
+  | "trap_hype"
+  | "motivational"
+  | "melancholic"
+  | "kinetic_lyric_drop"
+  | "festival_drop"
+  | "retro_vhs"
+  | "raw_backstage"
+  | "noir_bw"
+  | "crowd_anthem";
 
 export type ShotTag =
   | "stage_fire"
@@ -51,6 +62,8 @@ export interface Clip {
 export interface Timeline {
   job_id: string;
   template: TemplateName;
+  style_preset?: StylePreset;
+  label?: string;
   aspect_ratio: "9:16";
   ai_disclosure_badge: boolean;
   audio: { source_file: string; start: number; end: number };
@@ -69,4 +82,9 @@ export interface JobResult {
   timeline: Timeline;
   shots: ShotsResult;
   video_url: string;
+}
+
+export interface BatchCreated {
+  batch_id: string;
+  job_ids: string[];
 }

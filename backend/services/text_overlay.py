@@ -9,10 +9,12 @@ clears, the hook starts/ends) starts a new "state". Each distinct state is drawn
 transparent 1080x1920 PNG; an ffconcat playlist shows each PNG for its duration, and the
 renderer overlays that single image stream on the cut video.
 
-Kinetic lyrics style (from the reference clip):
-  - words appear one by one and build a block of up to 4 lines, then the block clears
-  - lines are justified (first word flush left, last word flush right)
-  - thin white condensed sans, no outline, block centred in the upper-middle of the frame
+Kinetic lyric presets (Timeline.style_preset):
+  - `cyan_pop` (default, from the reference clip): words appear one by one and build a
+    justified block of up to 4 lines (first word flush left, last flush right), thin white
+    condensed sans in the upper-middle of the frame; the word being sung is electric cyan.
+  - `gold_center`: the whole phrase is shown centred mid-frame in bold uppercase; upcoming
+    words are translucent, the word being sung is gold, sung words are white (karaoke).
 """
 
 from __future__ import annotations
@@ -43,6 +45,17 @@ MAX_CHARS_PER_LINE = 13
 MAX_LINES = 4
 NEW_BLOCK_GAP = 0.7  # silence (s) that starts a new block
 BLOCK_HOLD = 0.8  # how long a finished block stays before clearing (s)
+
+# gold_center preset
+GOLD_SIZE = 84
+GOLD_WEIGHT = 700
+GOLD_TOP = 0.42 * H
+GOLD_MAX_CHARS_PER_LINE = 16
+
+WHITE = (255, 255, 255, 255)
+CYAN = (0, 229, 255, 255)
+GOLD = (255, 212, 0, 255)
+UPCOMING = (255, 255, 255, 110)
 
 HOOK_SIZE = 62
 HOOK_WEIGHT = 700
@@ -105,10 +118,21 @@ def _norm(word: str) -> str:
     return re.sub(r"[^\w]+", "", word.lower())
 
 
+def _analysis_path(job_path: Path) -> Path | None:
+    """audio_analysis.json of the job; variants render in {job}/variants/{id}/."""
+    roots = [job_path]
+    if job_path.parent.name == "variants":
+        roots.append(job_path.parent.parent)
+    for root in roots:
+        if (root / "audio_analysis.json").is_file():
+            return root / "audio_analysis.json"
+    return None
+
+
 def _words_from_analysis(job_path: Path, audio_start: float, audio_end: float) -> list[TimedWord]:
     """Per-word times from audio_analysis.json (Whisper or forced alignment), in timeline time."""
-    path = job_path / "audio_analysis.json"
-    if not path.is_file():
+    path = _analysis_path(job_path)
+    if path is None:
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8")).get("words") or []
@@ -153,10 +177,24 @@ def kinetic_words(timeline: Timeline, job_path: Path) -> list[TimedWord]:
     return from_lines
 
 
-def layout_blocks(words: list[TimedWord], total: float) -> list[Block]:
-    font = _font(LYRIC_SIZE, LYRIC_WEIGHT)
-    line_step = LYRIC_SIZE * LYRIC_LINE_HEIGHT
+def _is_gold(preset: str) -> bool:
+    return preset == "gold_center"
+
+
+def lyric_font(preset: str = "cyan_pop") -> ImageFont.FreeTypeFont:
+    return _font(GOLD_SIZE, GOLD_WEIGHT) if _is_gold(preset) else _font(LYRIC_SIZE, LYRIC_WEIGHT)
+
+
+def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop") -> list[Block]:
+    gold = _is_gold(preset)
+    font = lyric_font(preset)
+    size = GOLD_SIZE if gold else LYRIC_SIZE
+    line_step = size * (1.2 if gold else LYRIC_LINE_HEIGHT)
+    max_chars = GOLD_MAX_CHARS_PER_LINE if gold else MAX_CHARS_PER_LINE
+    max_words = 4 if gold else MAX_WORDS_PER_LINE
     x0 = (W - BLOCK_WIDTH) / 2
+    if gold:
+        words = [TimedWord(w.text.upper(), w.start, w.end) for w in words]
 
     # 1. Group words into blocks (new block on a pause or when it would exceed MAX_LINES).
     groups: list[list[list[TimedWord]]] = []  # blocks -> lines -> words
@@ -165,7 +203,7 @@ def layout_blocks(words: list[TimedWord], total: float) -> list[Block]:
         new_block = not groups or (prev_end is not None and w.start - prev_end > NEW_BLOCK_GAP)
         if not new_block:
             line = groups[-1][-1]
-            fits = len(line) < MAX_WORDS_PER_LINE and len(" ".join(x.text for x in line + [w])) <= MAX_CHARS_PER_LINE
+            fits = len(line) < max_words and len(" ".join(x.text for x in line + [w])) <= max_chars
             if not fits:
                 if len(groups[-1]) >= MAX_LINES:
                     new_block = True
@@ -177,17 +215,24 @@ def layout_blocks(words: list[TimedWord], total: float) -> list[Block]:
             groups.append([[w]])
         prev_end = w.end
 
-    # 2. Place words: justified lines (first word left, last word right, even gaps).
+    # 2. Place words: cyan_pop justifies lines (first word left, last word right, even gaps);
+    #    gold_center centres each line with normal spacing.
     blocks: list[Block] = []
+    space = font.getlength(" ")
     for g in groups:
         block = Block()
         for li, line in enumerate(g):
-            y = BLOCK_TOP + li * line_step
+            y = (GOLD_TOP - (len(g) - 1) * line_step / 2 if gold else BLOCK_TOP) + li * line_step
             widths = [_text_width(w.text, font) for w in line]
-            if len(line) == 1:
+            if gold:
+                xs, x = [], (W - (sum(widths) + space * (len(line) - 1))) / 2
+                for wd in widths:
+                    xs.append(x)
+                    x += wd + space
+            elif len(line) == 1:
                 xs = [x0]
             else:
-                gap = max(font.getlength(" "), (BLOCK_WIDTH - sum(widths)) / (len(line) - 1))
+                gap = max(space, (BLOCK_WIDTH - sum(widths)) / (len(line) - 1))
                 xs, x = [], x0
                 for wd in widths:
                     xs.append(x)
@@ -237,8 +282,12 @@ def _badge_items() -> list[tuple[float, float, str, ImageFont.FreeTypeFont]]:
 
 @dataclass(frozen=True)
 class _State:
-    lyric_words: tuple[int, ...] = ()  # indices into the flat placed-word list
+    lyric_words: tuple[tuple[int, str], ...] = ()  # (placed-word index, "sung"|"active"|"upcoming")
     hook: bool = False
+
+
+def _is_kinetic(template: str) -> bool:
+    return template in ("kinetic_lyrics", "kinetic_lyric")
 
 
 def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Path | None:
@@ -248,15 +297,20 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
     for stale in out_dir.glob("*"):
         stale.unlink()
 
+    preset = timeline.style_preset or "cyan_pop"
+    gold = _is_gold(preset)
     placed: list[PlacedWord] = []
-    word_windows: list[tuple[float, float]] = []
-    if timeline.template == "kinetic_lyrics" and timeline.lyrics:
-        for block in layout_blocks(kinetic_words(timeline, job_path), total):
+    word_windows: list[tuple[float, float]] = []  # when each word is on screen
+    if _is_kinetic(timeline.template) and timeline.lyrics:
+        for block in layout_blocks(kinetic_words(timeline, job_path), total, preset):
+            # gold_center shows the whole phrase up front; cyan_pop reveals word by word.
+            block_start = block.words[0].word.start
             for pw in block.words:
                 placed.append(pw)
-                word_windows.append((pw.word.start, block.end))
+                word_windows.append((block_start if gold else pw.word.start, block.end))
 
-    hook = timeline.overlay_hook if timeline.template == "pov_concert_cut" else None
+    # The timeline is the source of truth: the director leaves the hook out of lyric videos.
+    hook = timeline.overlay_hook
     hook_window = (hook.start, min(hook.end, total)) if hook and hook.text.strip() else None
     badge = timeline.ai_disclosure_badge
     if not placed and not hook_window and not badge:
@@ -264,27 +318,39 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
 
     # Every time point where visible text changes.
     cuts = {0.0, total}
-    for s, e in word_windows:
-        cuts |= {s, e}
+    for (s, e), pw in zip(word_windows, placed):
+        cuts |= {s, e, pw.word.start, pw.word.end}
     if hook_window:
         cuts |= set(hook_window)
     times = sorted(t for t in cuts if 0.0 <= t <= total)
 
+    def word_style(pw: PlacedWord, t: float) -> str:
+        if t < pw.word.start:
+            return "upcoming"
+        return "active" if t < pw.word.end else "sung"
+
     def state_at(t: float) -> _State:
         return _State(
-            lyric_words=tuple(i for i, (s, e) in enumerate(word_windows) if s <= t < e),
+            lyric_words=tuple(
+                (i, word_style(placed[i], t)) for i, (s, e) in enumerate(word_windows) if s <= t < e
+            ),
             hook=bool(hook_window and hook_window[0] <= t < hook_window[1]),
         )
+
+    colours = {"sung": WHITE, "active": GOLD if gold else CYAN, "upcoming": UPCOMING if gold else WHITE}
 
     pngs: dict[_State, Path] = {}
 
     def png_for(state: _State) -> Path:
         if state not in pngs:
             canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            font = _font(LYRIC_SIZE, LYRIC_WEIGHT)
-            lyric_items = [(placed[i].x, placed[i].y, placed[i].word.text, font) for i in state.lyric_words]
-            if lyric_items:
-                _draw_with_shadow(canvas, lyric_items)
+            font = lyric_font(preset)
+            for style in ("upcoming", "sung", "active"):
+                items = [(placed[i].x, placed[i].y, placed[i].word.text, font)
+                         for i, st in state.lyric_words if st == style]
+                if items:
+                    _draw_with_shadow(canvas, items, fill=colours[style],
+                                      shadow_alpha=60 if style == "upcoming" else 110)
             if state.hook and hook:
                 _draw_with_shadow(canvas, _hook_items(hook.text, hook.y_pos), stroke=3, shadow_alpha=140)
             if badge:

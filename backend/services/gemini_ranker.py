@@ -426,6 +426,8 @@ def _tag_sheet(sheet: dict, user_focus: str) -> dict[str, dict]:
             return parsed
         except Exception as exc:
             log.warning("Gemini call failed for %s (attempt %d): %s", sheet_path.name, attempt + 1, exc)
+            if "GenerateRequestsPerDay" in str(exc):
+                break
             if attempt < GEMINI_RETRIES:
                 time.sleep(0.5)
     return {}

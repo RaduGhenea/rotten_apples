@@ -1,4 +1,4 @@
-import type { ExportFormat, JobResult, JobStatus, TemplateName } from "./types";
+import type { BatchCreated, ExportFormat, JobResult, JobStatus, StylePreset, TemplateName } from "./types";
 
 // Same-origin: Vite proxies /api and /static to the backend (see vite.config.ts).
 const BASE = "";
@@ -25,6 +25,22 @@ export async function createJob(params: {
   form.append("artist_prompt", params.artistPrompt ?? "");
   form.append("lyrics", params.lyrics ?? "");
   return json(await fetch(`${BASE}/api/jobs`, { method: "POST", body: form }));
+}
+
+export async function createBatch(params: {
+  video: File;
+  audio?: File | null;
+  stylePresets: StylePreset[];
+  clipCount: number;
+  artistPrompt?: string;
+}): Promise<BatchCreated> {
+  const form = new FormData();
+  form.append("video", params.video);
+  if (params.audio) form.append("audio", params.audio);
+  for (const preset of params.stylePresets) form.append("style_presets", preset);
+  form.append("clip_count", String(params.clipCount));
+  form.append("artist_prompt", params.artistPrompt ?? "");
+  return json(await fetch(`${BASE}/api/batches`, { method: "POST", body: form }));
 }
 
 export async function getStatus(jobId: string): Promise<JobStatus> {

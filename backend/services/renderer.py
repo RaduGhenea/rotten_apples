@@ -1,14 +1,20 @@
-"""FFmpeg 9:16 vertical renderer. Owner: Dev 4.
+"""FFmpeg 9:16 vertical renderer with kinetic word reveal & zero-dropout audio muxing.
 
-Renders a canonical Timeline into {job_dir}/output.mp4 (1080x1920, H.264 + AAC):
-  - Input-seeking per-clip trim from source video + smart 9:16 crop on clip.crop_x
-  - Audio slice from timeline.audio.start -> timeline.audio.end
-  - Template 1 (pov_concert_cut): wrapped hook caption
-  - Template 2 (kinetic_lyrics): word-by-word justified lyric blocks + colour grade
-  - EU AI Act Art. 9.2: optional bottom-right "AI-Assisted Edit" badge + container metadata
-  - All text is drawn by services/text_overlay.py (Pillow PNGs + `overlay`), so no
-    drawtext/libass FFmpeg build is required
-  - Atomic output swap (temp file + os.replace) and 3-level render fallback for live demos
+Renders a canonical `Timeline` into `{job_dir}/output.mp4` (1080x1920, 30fps, H.264 + AAC):
+  - Never concatenates camera audio from individual clips (`concat=...:v=1:a=0`).
+  - Normalizes every trimmed video segment before concat:
+    `setpts=PTS-STARTPTS,fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920...,setsar=1`
+  - Slices ONE single continuous master audio track matching the exact summed clip duration
+    (`total_duration`), clamping `audio_start` so `audio_start + total_duration <= track_duration`,
+    and applying sample-accurate `atrim -> asetpts -> aresample=48000:async=1:first_pts=0 -> afade`
+    encoded as `-c:a aac -b:a 192k -ar 48000 -ac 2 -shortest`.
+  - Kinetic Lyric Reveal (`kinetic_lyric` / `kinetic_lyrics`): two typography presets
+    (`cyan_pop` justified word-by-word block vs. `gold_center` centered karaoke phrase), synced to
+    word timestamps, plus a moody colour grade.
+  - Beat-Cut POV & Long-Take POV: wrapped centered hook/quote overlay.
+  - EU AI Act Art. 9.2: `"AI-Assisted Edit"` visual badge + MP4 container metadata.
+  - All text is drawn by services/text_overlay.py (Pillow PNGs composited with `overlay`), so
+    no drawtext/libass FFmpeg build is required.
 """
 
 from __future__ import annotations
@@ -27,22 +33,35 @@ log = logging.getLogger("clipper.renderer")
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 TARGET_FPS = 30
-AUDIO_FADE_IN_SEC = 0.12
-AUDIO_FADE_OUT_SEC = 0.20
+AUDIO_FADE_IN_SEC = 0.05
+AUDIO_FADE_OUT_SEC = 0.10
+
+
+def _search_roots(job_path: Path) -> tuple[Path, ...]:
+    """Search `job_path` first, then parent job workspace if rendering inside `variants/{id}/`."""
+    roots = [job_path]
+    if job_path.parent.name == "variants":
+        roots.append(job_path.parent.parent)
+    elif job_path.parent.is_dir():
+        roots.append(job_path.parent)
+    return tuple(roots)
 
 
 def _resolve_media_path(job_path: Path, filename: str, fallbacks: tuple[str, ...] = ()) -> Path:
-    """Resolve a media path relative to job_dir with safe fallbacks."""
+    """Resolve a media path relative to `job_dir` (or parent workspace) with safe fallbacks."""
     candidate = Path(filename)
     if candidate.is_absolute() and candidate.is_file():
         return candidate
-    in_job = job_path / filename
-    if in_job.is_file():
-        return in_job
+    roots = _search_roots(job_path)
+    for root in roots:
+        in_dir = root / filename
+        if in_dir.is_file():
+            return in_dir
     for fb in fallbacks:
-        fb_path = job_path / fb
-        if fb_path.is_file():
-            return fb_path
+        for root in roots:
+            fb_path = root / fb
+            if fb_path.is_file():
+                return fb_path
     raise FileNotFoundError(f"Media file '{filename}' not found in {job_path}")
 
 
@@ -69,15 +88,16 @@ def _probe_duration(media_path: Path) -> float | None:
 
 
 def _find_master_audio(job_path: Path) -> Path | None:
-    """Return an uploaded master_audio.* file in job_path if present."""
-    for p in sorted(job_path.glob("master_audio.*")):
-        if p.is_file():
-            return p
+    """Return an uploaded `master_audio.*` file in `job_path` (or parent job dir) if present."""
+    for root in _search_roots(job_path):
+        for p in sorted(root.glob("master_audio.*")):
+            if p.is_file():
+                return p
     return None
 
 
 def _has_audio_stream(media_path: Path) -> bool:
-    """Check via ffprobe whether media_path contains at least one audio stream."""
+    """Check via ffprobe whether `media_path` contains at least one audio stream."""
     cmd = [
         "ffprobe",
         "-v",
@@ -97,6 +117,10 @@ def _has_audio_stream(media_path: Path) -> bool:
         return False
 
 
+def _is_kinetic_template(template: str) -> bool:
+    return template in ("kinetic_lyrics", "kinetic_lyric")
+
+
 def _build_render_command(
     timeline: Timeline,
     clips: list[Clip],
@@ -105,20 +129,12 @@ def _build_render_command(
     level: str,
     duration_cache: dict[Path, float | None],
 ) -> list[str]:
-    """Build the FFmpeg command for one render attempt.
-
-    Levels (tried in order by render_timeline):
-      - "full":       smart crop on crop_x + hook/lyrics + visible AI badge + faded audio
-      - "no_text":    smart crop + faded audio, no text overlays (badge kept as metadata)
-      - "plain":      simplest centre fill-crop + raw audio, no overlays
-      - "video_only": simplest centre fill-crop, silent (-an), last-resort safety net
-    """
+    """Build the FFmpeg command for one render attempt."""
     def get_duration(p: Path) -> float | None:
         if p not in duration_cache:
             duration_cache[p] = _probe_duration(p)
         return duration_cache[p]
 
-    # Clamp clips against real source duration so out-of-range timestamps never produce 0-frame inputs.
     resolved_clips: list[tuple[Clip, Path, float, float]] = []
     for clip in clips:
         clip_src = _resolve_media_path(job_path, clip.source_file, fallbacks=("source.mp4",))
@@ -142,40 +158,42 @@ def _build_render_command(
             resolved_clips.append((clip, clip_src, in_sec, out_sec - in_sec))
 
     if not resolved_clips:
-        # Last-resort guard: if every clip was out of bounds (e.g. mock fixture on a short clip),
-        # take the opening slice of the first clip's source so the pipeline still produces a video.
         fallback_src = _resolve_media_path(job_path, clips[0].source_file, fallbacks=("source.mp4",))
         src_dur = get_duration(fallback_src) or 5.0
         log.warning("All clips out of source bounds; falling back to 0.0..%.2fs.", min(src_dur, 8.0))
         resolved_clips.append((clips[0], fallback_src, 0.0, max(0.5, min(src_dur, 8.0))))
 
-    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
     total_video_dur = 0.0
 
+    # Video inputs ONLY: source clip audio is never mapped or concatenated.
+    # `-threads 2` per input prevents 9x16 4K reference-frame buffers from spiking >8 GB RAM on laptops.
     for idx, (clip, clip_src, in_sec, duration) in enumerate(resolved_clips):
         total_video_dur += duration
-        cmd.extend(["-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
+        cmd.extend(["-threads", "2", "-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
 
         if level in ("plain", "video_only"):
-            geom = (
-                f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
-                f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
-            )
+            crop_expr = f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
         else:
             crop_x = min(1.0, max(0.0, clip.crop_x))
-            # Safe 9:16 crop for both landscape (iw/ih >= 9/16) and already-vertical sources.
-            geom = (
-                "crop="
-                "w='min(iw,ih*9/16)':"
-                "h='min(ih,iw*16/9)':"
-                f"x='max(0,min(iw-min(iw,ih*9/16),iw*{crop_x:.4f}-min(iw,ih*9/16)/2))':"
-                "y='(ih-min(ih,iw*16/9))/2',"
-                f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos"
+            half_w = TARGET_WIDTH // 2
+            crop_expr = (
+                f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:"
+                f"x='max(0,min(iw-{TARGET_WIDTH},iw*{crop_x:.4f}-{half_w}))':"
+                f"y='(ih-{TARGET_HEIGHT})/2'"
             )
+
+        # Normalize timestamps, constant 30fps, 1080x1920 fill-scale + crop, and SAR=1 before concat
         filter_parts.append(
-            f"[{idx}:v]{geom},fps={TARGET_FPS},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
+            f"[{idx}:v]"
+            f"setpts=PTS-STARTPTS,"
+            f"fps={TARGET_FPS},"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"{crop_expr},"
+            f"setsar=1,"
+            f"format=yuv420p[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
 
@@ -187,7 +205,7 @@ def _build_render_command(
 
     next_input = len(resolved_clips)
 
-    if level == "full" and timeline.template == "kinetic_lyrics":
+    if level == "full" and _is_kinetic_template(timeline.template):
         # Moody music-video grade like the kinetic reference: a bit more contrast and
         # saturation, slightly darker, soft vignette (stock filters, any FFmpeg build).
         filter_parts.append(
@@ -209,17 +227,15 @@ def _build_render_command(
             next_input += 1
             final_v = "[vout]"
 
-    # Audio slice with short fade-in/out to prevent clicks at cut boundaries.
+    # Single continuous master audio slice matching `total_video_dur` with sample-accurate `atrim`.
     audio_map: str | None = None
-    audio_dur = max(0.0, timeline.audio.end - timeline.audio.start)
-    if level != "video_only" and audio_dur > 0:
+    if level != "video_only" and total_video_dur > 0.05:
         master_audio = _find_master_audio(job_path)
         audio_src: Path | None = None
         if timeline.audio.source_file == "audio.wav" and master_audio is not None:
-            # Prefer full-quality uploaded master track over Dev 1's 22kHz mono analysis WAV.
             audio_src = master_audio
         else:
-            fallbacks = ((master_audio.name,) if master_audio else ()) + ("audio.wav", "source.mp4")
+            fallbacks = ((master_audio.name,) if master_audio else ()) + ("source.mp4", "audio.wav")
             try:
                 audio_src = _resolve_media_path(job_path, timeline.audio.source_file, fallbacks=fallbacks)
             except FileNotFoundError:
@@ -230,31 +246,38 @@ def _build_render_command(
         if audio_src is not None and _has_audio_stream(audio_src):
             audio_start = max(0.0, timeline.audio.start)
             audio_src_dur = get_duration(audio_src)
-            if audio_src_dur is not None:
-                if audio_start >= audio_src_dur - 0.1:
-                    log.warning(
-                        "audio.start=%.2fs exceeds audio duration %.2fs; clamping to 0.0s.",
-                        audio_start, audio_src_dur,
-                    )
+            if audio_src_dur is not None and audio_src_dur > 0:
+                if total_video_dur >= audio_src_dur:
                     audio_start = 0.0
-                avail_audio = max(0.0, audio_src_dur - audio_start)
-                slice_dur = min(audio_dur, total_video_dur, avail_audio)
-            else:
-                slice_dur = min(audio_dur, total_video_dur)
-
-            if slice_dur >= 0.1:
-                audio_input_idx = next_input
-                cmd.extend(["-ss", f"{audio_start:.4f}", "-t", f"{slice_dur:.4f}", "-i", str(audio_src)])
-                if level != "plain" and slice_dur > (AUDIO_FADE_IN_SEC + AUDIO_FADE_OUT_SEC + 0.1):
-                    fade_out_start = max(0.0, slice_dur - AUDIO_FADE_OUT_SEC)
-                    filter_parts.append(
-                        f"[{audio_input_idx}:a:0]"
-                        f"afade=t=in:st=0:d={AUDIO_FADE_IN_SEC:.3f},"
-                        f"afade=t=out:st={fade_out_start:.3f}:d={AUDIO_FADE_OUT_SEC:.3f}[aout]"
-                    )
-                    audio_map = "[aout]"
+                    slice_dur = audio_src_dur
                 else:
-                    audio_map = f"{audio_input_idx}:a:0"
+                    # Clamp audio_start so audio_start + total_video_dur <= track_duration (no trailing silence)
+                    if audio_start + total_video_dur > audio_src_dur:
+                        clamped = max(0.0, audio_src_dur - total_video_dur)
+                        log.warning(
+                            "Clamping audio_start from %.2fs to %.2fs so %.2fs audio fits track duration %.2fs.",
+                            audio_start, clamped, total_video_dur, audio_src_dur,
+                        )
+                        audio_start = clamped
+                    slice_dur = total_video_dur
+            else:
+                slice_dur = total_video_dur
+
+            if slice_dur >= 0.05:
+                audio_input_idx = next_input
+                cmd.extend(["-i", str(audio_src)])
+                fade_in = min(AUDIO_FADE_IN_SEC, slice_dur * 0.25)
+                fade_out = min(AUDIO_FADE_OUT_SEC, slice_dur * 0.25)
+                fade_out_st = max(0.0, slice_dur - fade_out)
+                filter_parts.append(
+                    f"[{audio_input_idx}:a:0]"
+                    f"atrim=start={audio_start:.4f}:duration={slice_dur:.4f},"
+                    f"asetpts=PTS-STARTPTS,"
+                    f"aresample=48000:async=1:first_pts=0,"
+                    f"afade=t=in:st=0:d={fade_in:.3f},"
+                    f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f}[aout]"
+                )
+                audio_map = "[aout]"
         elif audio_src is not None:
             log.warning("Audio source %s has no audio stream; rendering silent video.", audio_src)
 
@@ -267,11 +290,10 @@ def _build_render_command(
     cmd.extend(
         [
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", "-shortest",
+            "-r", str(TARGET_FPS), "-movflags", "+faststart", "-shortest",
         ]
     )
     if timeline.ai_disclosure_badge:
-        # Container metadata is kept at every level, so the EU AI Act tag survives fallbacks.
         cmd.extend(
             [
                 "-metadata", "comment=AI-Assisted Edit",
@@ -283,7 +305,7 @@ def _build_render_command(
 
 
 def _check_timeline_drift(clips: list[Clip]) -> None:
-    """Warn if clip timeline_start/timeline_end has gaps, overlaps, or duration drift."""
+    """Warn if clip `timeline_start`/`timeline_end` has gaps, overlaps, or duration drift."""
     cursor = 0.0
     for clip in clips:
         src_dur = clip.out_sec - clip.in_sec
@@ -305,13 +327,7 @@ RENDER_LEVELS = ("full", "no_text", "plain", "video_only")
 
 
 def render_timeline(timeline: Timeline, job_dir: str) -> str:
-    """Render {job_dir}/output.mp4 from a canonical Timeline and return its path.
-
-    - Renders into a unique temp file, then os.replace()s it onto output.mp4, so readers
-      only ever see the previous complete video or the new complete video.
-    - On failure, retries with progressively simpler renders (see _build_render_command).
-      Only raises if every level fails; the previous output.mp4 is left untouched.
-    """
+    """Render `{job_dir}/output.mp4` from a canonical `Timeline` and return its path."""
     job_path = Path(job_dir)
     job_path.mkdir(parents=True, exist_ok=True)
     output_path = job_path / "output.mp4"
@@ -334,11 +350,11 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
                 raise RuntimeError(f"ffmpeg exit {proc.returncode}: {proc.stderr.strip()}")
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                 raise RuntimeError("ffmpeg produced no output")
-            os.replace(tmp_path, output_path)  # atomic on the same filesystem
+            os.replace(tmp_path, output_path)
             if level != "full":
                 log.warning("Rendered with fallback level '%s' (earlier attempts failed).", level)
             return str(output_path)
-        except Exception as exc:  # noqa: BLE001 - every failure should trigger the next fallback
+        except Exception as exc:  # noqa: BLE001
             log.error("Render attempt '%s' failed: %s", level, exc)
             errors.append(f"[{level}] {exc}")
         finally:
