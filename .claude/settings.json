@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff)"
+    ],
+    "ask": [
+      "Edit",
+      "Write",
+      "WebFetch"
+    ]
+  }
+}

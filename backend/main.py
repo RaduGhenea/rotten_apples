@@ -1,0 +1,183 @@
+"""FastAPI app, routes and job orchestration. Owner: Dev 3.
+
+Run from backend/:  uvicorn main:app --reload --port 8000
+"""
+
+import json
+import logging
+import shutil
+import uuid
+from pathlib import Path
+
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+import config
+from schemas import (
+    ExportFormat,
+    JobCreated,
+    JobResult,
+    JobStage,
+    JobStatus,
+    ReeditRequest,
+    ShotsResult,
+    TemplateName,
+    Timeline,
+)
+from services import audio_analyzer, director, exporters, gemini_ranker, ingest, renderer, visual_segmenter
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("clipper")
+
+app = FastAPI(title="HACKSTAGE Clipper")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.mount("/static", StaticFiles(directory=config.WORKSPACE_DIR), name="static")
+
+
+# --- job state helpers (state lives as JSON files in workspace/{job_id}/) -----
+
+
+def _job_dir(job_id: str) -> Path:
+    d = config.job_dir(job_id)
+    if not d.is_dir():
+        raise HTTPException(404, f"Unknown job {job_id}")
+    return d
+
+
+def _set_status(job_id: str, stage: JobStage, progress: int, error: str | None = None) -> None:
+    status = JobStatus(stage=stage, progress=progress, error=error)
+    (config.job_dir(job_id) / "status.json").write_text(status.model_dump_json())
+
+
+def _write(path: Path, model) -> None:
+    path.write_text(model.model_dump_json(indent=2))
+
+
+def _video_url(job_id: str) -> str:
+    return f"/static/{job_id}/output.mp4"
+
+
+# --- pipeline -----------------------------------------------------------------
+
+
+def run_pipeline(job_id: str) -> None:
+    d = config.job_dir(job_id)
+    params = json.loads((d / "job.json").read_text())
+    try:
+        _set_status(job_id, "ingest", 5)
+        ingest.create_proxies(str(d / "source.mp4"), str(d), params.get("audio_path"))
+
+        _set_status(job_id, "audio", 20)
+        audio = audio_analyzer.analyze_audio(
+            str(d / "audio.wav"), extract_lyrics=params["template"] == "kinetic_lyrics"
+        )
+        _write(d / "audio_analysis.json", audio)
+
+        _set_status(job_id, "vision", 40)
+        raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
+        shots = gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
+        _write(d / "shots.json", shots)
+
+        _set_status(job_id, "director", 65)
+        timeline = director.generate_timeline(
+            audio, shots, params["template"], params.get("artist_prompt", ""), job_id=job_id
+        )
+        _write(d / "timeline.json", timeline)
+
+        _set_status(job_id, "render", 80)
+        renderer.render_timeline(timeline, str(d))
+
+        _set_status(job_id, "done", 100)
+    except Exception as exc:  # keep the server alive for the demo
+        log.exception("Pipeline failed for job %s", job_id)
+        _set_status(job_id, "error", 100, str(exc))
+
+
+# --- routes -------------------------------------------------------------------
+
+
+@app.post("/api/jobs", response_model=JobCreated)
+async def create_job(
+    background_tasks: BackgroundTasks,
+    video: UploadFile = File(...),
+    audio: UploadFile | None = File(None),
+    template: TemplateName = Form("pov_concert_cut"),
+    artist_prompt: str = Form(""),
+) -> JobCreated:
+    job_id = uuid.uuid4().hex[:12]
+    d = config.job_dir(job_id)
+    d.mkdir(parents=True)
+
+    with (d / "source.mp4").open("wb") as f:
+        shutil.copyfileobj(video.file, f)
+
+    audio_path = None
+    if audio is not None and audio.filename:
+        suffix = Path(audio.filename).suffix or ".wav"
+        audio_path = str(d / f"master_audio{suffix}")
+        with open(audio_path, "wb") as f:
+            shutil.copyfileobj(audio.file, f)
+
+    params = {"template": template, "artist_prompt": artist_prompt, "audio_path": audio_path}
+    (d / "job.json").write_text(json.dumps(params, indent=2))
+    _set_status(job_id, "ingest", 0)
+
+    background_tasks.add_task(run_pipeline, job_id)
+    return JobCreated(job_id=job_id)
+
+
+@app.get("/api/jobs/{job_id}/status", response_model=JobStatus)
+def get_status(job_id: str) -> JobStatus:
+    return JobStatus.model_validate_json((_job_dir(job_id) / "status.json").read_text())
+
+
+@app.get("/api/jobs/{job_id}/result", response_model=JobResult)
+def get_result(job_id: str) -> JobResult:
+    d = _job_dir(job_id)
+    if not (d / "timeline.json").exists():
+        raise HTTPException(409, "Job not finished yet")
+    return JobResult(
+        timeline=Timeline.model_validate_json((d / "timeline.json").read_text()),
+        shots=ShotsResult.model_validate_json((d / "shots.json").read_text()),
+        video_url=_video_url(job_id),
+    )
+
+
+@app.post("/api/jobs/{job_id}/reedit", response_model=JobResult)
+def reedit(job_id: str, body: ReeditRequest) -> JobResult:
+    d = _job_dir(job_id)
+    timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
+    shots = ShotsResult.model_validate_json((d / "shots.json").read_text())
+
+    new_timeline = director.mutate_timeline(timeline, shots, body.prompt)
+    _write(d / "timeline.json", new_timeline)
+    renderer.render_timeline(new_timeline, str(d))
+    return JobResult(timeline=new_timeline, shots=shots, video_url=_video_url(job_id))
+
+
+@app.get("/api/jobs/{job_id}/export/{fmt}")
+def export(job_id: str, fmt: ExportFormat) -> FileResponse:
+    d = _job_dir(job_id)
+    timeline = Timeline.model_validate_json((d / "timeline.json").read_text())
+    if fmt == "fcpxml":
+        path = exporters.export_fcpxml(timeline, str(d))
+    elif fmt == "json":
+        path = exporters.export_json_bundle(timeline, str(d))
+    else:
+        path = str(d / "output.mp4")
+    if not Path(path).exists():
+        raise HTTPException(404, f"{fmt} export not available yet")
+    return FileResponse(path, filename=f"{job_id}{Path(path).suffix}")
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "gemini_key_set": bool(config.GEMINI_API_KEY)}
+

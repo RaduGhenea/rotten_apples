@@ -1,0 +1,55 @@
+{
+  "video_width": 1920,
+  "video_height": 1080,
+  "fps": 30.0,
+  "shots": [
+    {
+      "shot_id": "s_001",
+      "start": 12.0,
+      "end": 14.0,
+      "sharpness": 0.85,
+      "motion": 0.72,
+      "tags": ["artist_closeup", "stage_lights"],
+      "visual_energy": 8.5,
+      "subject_x_center": 0.5,
+      "composite_score": 0.84,
+      "keyframe_path": "keyframes/s_001.jpg"
+    },
+    {
+      "shot_id": "s_002",
+      "start": 30.0,
+      "end": 32.0,
+      "sharpness": 0.78,
+      "motion": 0.91,
+      "tags": ["stage_fire", "wide_stage"],
+      "visual_energy": 9.2,
+      "subject_x_center": 0.42,
+      "composite_score": 0.88,
+      "keyframe_path": "keyframes/s_002.jpg"
+    },
+    {
+      "shot_id": "s_003",
+      "start": 64.0,
+      "end": 66.0,
+      "sharpness": 0.62,
+      "motion": 0.80,
+      "tags": ["crowd"],
+      "visual_energy": 7.0,
+      "subject_x_center": 0.55,
+      "composite_score": 0.71,
+      "keyframe_path": "keyframes/s_003.jpg"
+    },
+    {
+      "shot_id": "s_004",
+      "start": 90.0,
+      "end": 92.0,
+      "sharpness": 0.70,
+      "motion": 0.40,
+      "tags": ["silhouette", "stage_lights"],
+      "visual_energy": 6.0,
+      "subject_x_center": 0.61,
+      "composite_score": 0.57,
+      "keyframe_path": "keyframes/s_004.jpg"
+    }
+  ]
+}
