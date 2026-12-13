@@ -59,6 +59,8 @@ class TextStyleOut(BaseModel):
     # clips.json files and older clients valid.
     highlight_enabled: bool = False
     highlight_color: str = Field("#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
+    # On-screen caption (Call to Action clips). None keeps the clip's current caption.
+    caption: str | None = Field(None, max_length=300)
 
 
 class ClipOut(BaseModel):
@@ -72,6 +74,7 @@ class ClipOut(BaseModel):
     text_style: TextStyleOut
     description: str
     lyrics: list[str]
+    caption: str | None = None  # the on-screen caption (Call to Action clips); None: no caption
     version: int = 1  # bumped on every re-render (cache busting)
 
 
@@ -185,6 +188,7 @@ def run_clips_pipeline(job_id: str) -> None:
                 text_style=TextStyleOut(font_family=system_fonts.DEFAULT_FAMILY,
                                         size=text_overlay.lyric_size(clip.style_preset), color="#ffffff"),
                 lyrics=[ln.text for ln in tl.lyrics],
+                caption=tl.overlay_hook.text if tl.overlay_hook else None,
             )
 
         # 1 render at a time on <=16 GB machines (4K decoders), 2 from 24 GB.
@@ -266,12 +270,21 @@ def set_clip_style(job_id: str, clip_id: str, body: TextStyleOut) -> ClipOut:
         from schemas import Timeline
 
         timeline = Timeline.model_validate_json((c_dir / "timeline.json").read_text(encoding="utf-8"))
+        caption = (body.caption or "").strip()
+        if body.caption is not None and timeline.overlay_hook is not None:
+            if not caption:
+                raise HTTPException(400, "Caption can't be empty")
+            # Only the overlay changes: the fast re-style path still reuses base_clean.mp4.
+            timeline.overlay_hook = timeline.overlay_hook.model_copy(update={"text": caption})
+            _write(c_dir / "timeline.json", timeline.model_dump_json(indent=2))
         try:
             renderer.restyle_timeline(timeline, str(c_dir))
         except Exception as exc:  # noqa: BLE001
             log.exception("Re-render with new text style failed for %s/%s", job_id, clip_id)
             raise HTTPException(500, f"Render failed: {exc}") from exc
-        clip.text_style = body
+        clip.text_style = body.model_copy(update={"caption": None})
+        if timeline.overlay_hook is not None:
+            clip.caption = timeline.overlay_hook.text
         clip.version += 1
         _write(path, data.model_dump_json(indent=2))
         return clip

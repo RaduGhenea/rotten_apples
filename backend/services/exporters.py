@@ -522,6 +522,8 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
                 text=hook.text.strip(),
                 style_id=f"ts{style_idx}",
                 font_size=64,
+                font=lyric_font,
+                color=lyric_color,
             )
             style_idx += 1
 

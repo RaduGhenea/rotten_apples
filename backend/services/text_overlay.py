@@ -75,7 +75,13 @@ UPCOMING = (255, 255, 255, 110)
 
 HOOK_SIZE = 62
 HOOK_WEIGHT = 700
-HOOK_WRAP_CHARS = 22
+HOOK_MAX_WIDTH = 0.84 * W  # caption lines wrap at this width (centred)
+HOOK_LEADING = 1.18
+HOOK_STROKE = 3
+
+# cta_center preset (Call to Action caption): bigger, bold, centred multi-line block
+CTA_SIZE = 72
+CTA_WEIGHT = 800
 
 BADGE_TEXT = "AI-Assisted Edit"
 BADGE_SIZE = 26
@@ -292,9 +298,16 @@ def _is_centered(preset: str) -> bool:
     return _is_gold(preset) or _is_red(preset)
 
 
+def _is_cta(preset: str) -> bool:
+    return preset == "cta_center"
+
+
 def lyric_size(preset: str = "cyan_pop", style: TextStyle | None = None) -> int:
+    """The editor's text size for a clip (lyrics; for cta_center the caption)."""
     if style and style.size:
         return style.size
+    if _is_cta(preset):
+        return CTA_SIZE
     if _is_red(preset):
         return RED_SIZE
     return GOLD_SIZE if _is_gold(preset) else LYRIC_SIZE
@@ -398,11 +411,11 @@ def _glyph(text: str, font: ImageFont.FreeTypeFont, fx: float, fy: float, fill, 
     if hit is not None:
         return hit
     pad = 5 * blur + stroke + 4  # Pillow's box-approximated Gaussian reaches past 3 sigma
-    l, t, r, b = font.getbbox(text, stroke_width=stroke)
+    left, top, right, bottom = font.getbbox(text, stroke_width=stroke)
     # the word's origin stays at a positive position in the tile (Pillow truncates negative
     # fractional coordinates differently from positive ones)
-    ox, oy = pad + max(0, -int(l) + 1), pad + max(0, -int(t) + 1)
-    w, h = ox + int(r) + pad + 4, oy + int(b) + pad + 4
+    ox, oy = pad + max(0, -int(left) + 1), pad + max(0, -int(top) + 1)
+    w, h = ox + int(right) + pad + 4, oy + int(bottom) + pad + 4
     shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     ImageDraw.Draw(shadow).text((ox + fx + 2, oy + fy + 3), text, font=font, fill=(0, 0, 0, shadow_alpha),
                                 stroke_width=stroke, stroke_fill=(0, 0, 0, shadow_alpha))
@@ -432,13 +445,33 @@ def _paste_clipped(canvas: Image.Image, tile: Image.Image, x: int, y: int) -> No
         canvas.alpha_composite(tile.crop((sx, sy, tile.width, tile.height)), dest=(x + sx, y + sy))
 
 
-def _hook_items(text: str, y_pos: float) -> list[tuple[float, float, str, ImageFont.FreeTypeFont]]:
-    import textwrap
+def _wrap(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
+    """Greedy word wrap by rendered width (explicit newlines kept)."""
+    out: list[str] = []
+    for para in text.strip().splitlines():
+        line = ""
+        for word in para.split():
+            trial = f"{line} {word}".strip()
+            if line and font.getlength(trial) > width:
+                out.append(line)
+                line = word
+            else:
+                line = trial
+        if line:
+            out.append(line)
+    return out
 
-    font = _font(HOOK_SIZE, HOOK_WEIGHT)
-    lines = textwrap.wrap(text.strip(), width=HOOK_WRAP_CHARS) or []
-    step = HOOK_SIZE * 1.15
-    return [((W - font.getlength(ln)) / 2, y_pos * H + i * step, ln, font) for i, ln in enumerate(lines)]
+
+def _hook_items(text: str, y_pos: float, preset: str = "", style: TextStyle | None = None
+                ) -> list[tuple[float, float, str, ImageFont.FreeTypeFont]]:
+    """The caption, centred, wrapped to HOOK_MAX_WIDTH, its first line's top at y_pos. Uses the
+    clip's text style (font, size) when set; else the preset's (cta_center: 72 px bold)."""
+    size = style.size if style and style.size else CTA_SIZE if _is_cta(preset) else HOOK_SIZE
+    font = _font(size, CTA_WEIGHT if _is_cta(preset) else HOOK_WEIGHT, style.font_path if style else None)
+    lines = _wrap(text, font, HOOK_MAX_WIDTH)
+    step = size * HOOK_LEADING
+    top = min(y_pos * H, H - 200 - step * len(lines))  # long captions stay above the badge
+    return [((W - font.getlength(ln)) / 2, top + i * step, ln, font) for i, ln in enumerate(lines)]
 
 
 def _badge_items() -> list[tuple[float, float, str, ImageFont.FreeTypeFont]]:
@@ -533,7 +566,8 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
                                       shadow_alpha=60 if word_state == "upcoming" else 110,
                                       stroke=RED_STROKE if red else 0)
             if state.hook and hook:
-                _draw_with_shadow(canvas, _hook_items(hook.text, hook.y_pos), stroke=3, shadow_alpha=140)
+                _draw_with_shadow(canvas, _hook_items(hook.text, hook.y_pos, preset, style), fill=sung,
+                                  stroke=HOOK_STROKE, shadow_alpha=140)
             if badge:
                 _draw_with_shadow(canvas, _badge_items(), fill=(255, 255, 255, 160), shadow_alpha=90, blur=3)
             path = out_dir / f"state_{len(pngs):03d}.png"
