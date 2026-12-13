@@ -132,6 +132,13 @@ Video types:
   LLM). Choruses come from `[Chorus]`/`[Refren]` headers or, in unlabelled lyrics, from repeated
   lines and pairs of consecutive lines; parenthetical ad-libs like "(skrr, skrr)" are ignored
   when comparing lines.
+- **Call to Action** (`strategies/cta.py`, built by `services/cta_engine.py`): 7.0-8.0 s over the
+  loudest chorus (beat to beat), 3-5 cuts of ~1.5-2.5 s on the beat alternating wide stage,
+  three-quarter and crowd shots (a shot where someone visibly sings only where it is the live,
+  in-sync footage), one continuous slice of the song, no cut sound. On screen: only a CTA caption
+  (one of the approved lines in `cta_engine.CTA_CAPTIONS`, a different one per clip; a prompt
+  like `caption: ...` overrides it) and the AI badge, no lyrics. The caption is editable in the
+  desktop editor with the font, size and colour (fast re-style). Rule-based (no LLM).
 
 Close-up and three-quarter shots are cropped to 9:16 around the performer's face in the cut's
 own window (`services/face_center.py`: YuNet face detection on 3 frames, the largest face, never

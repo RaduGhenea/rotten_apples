@@ -14,6 +14,8 @@ const editor = $("editor");
 const fontSel = $("font");
 const sizeIn = $("size");
 const colorIn = $("color");
+const captionIn = $("caption");
+const highlightToggle = $("highlight-toggle");
 const highlightIn = $("highlight");
 const highlightColorIn = $("highlight-color");
 const applyBtn = $("apply");
@@ -200,7 +202,7 @@ function renderClips() {
     const inner = el("div");
     inner.append(el("p", "clip-desc", clip.description));
     const lyr = el("div", "clip-lyrics");
-    clip.lyrics.forEach((line) => lyr.append(el("p", "", line)));
+    (clip.lyrics.length ? clip.lyrics : clip.caption ? [clip.caption] : []).forEach((line) => lyr.append(el("p", "", line)));
     inner.append(lyr);
     body.append(inner);
     li.append(head, body);
@@ -246,8 +248,14 @@ function loadFonts() {
 }
 
 async function fillEditor(clip) {
-  editor.hidden = !clip.lyrics.length;
+  // CTA clips: a static caption instead of sung lyrics (no word highlight).
+  const hasCaption = clip.caption != null;
+  editor.hidden = !clip.lyrics.length && !hasCaption;
   actions.hidden = false;
+  captionIn.hidden = !hasCaption;
+  captionIn.value = clip.caption ?? "";
+  highlightToggle.hidden = hasCaption;
+  highlightColorIn.hidden = hasCaption;
   await loadFonts();
   fontSel.value = clip.text_style.font_family;
   sizeIn.value = clip.text_style.size;
@@ -281,8 +289,9 @@ editor.addEventListener("submit", async (e) => {
         font_family: fontSel.value,
         size: Math.max(24, Math.min(240, Number(sizeIn.value) || clip.text_style.size)),
         color: colorIn.value,
-        highlight_enabled: highlightIn.checked,
+        highlight_enabled: clip.caption != null ? false : highlightIn.checked,
         highlight_color: highlightColorIn.value,
+        ...(clip.caption != null ? { caption: captionIn.value.trim() || clip.caption } : {}),
       }),
     });
     Object.assign(clip, updated);

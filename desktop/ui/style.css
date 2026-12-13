@@ -183,6 +183,19 @@ video {
   min-width: 0;
 }
 .editor select { width: 100%; appearance: none; cursor: pointer; }
+.editor textarea {
+  resize: none;
+  background: var(--field);
+  color: var(--text);
+  border: 0;
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  font: inherit;
+  line-height: 1.4;
+  outline: none;
+  user-select: text;
+}
+.editor textarea[hidden], .editor [hidden] { display: none; }
 .editor input[type="number"] { width: 84px; font-variant-numeric: tabular-nums; }
 
 .editor input[type="color"] {

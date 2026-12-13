@@ -30,11 +30,12 @@
       <nav class="tabs" id="tabs"></nav>
       <ol class="clips" id="clips"></ol>
       <form class="editor" id="editor" hidden>
+        <textarea id="caption" rows="3" aria-label="Caption" spellcheck="false" hidden></textarea>
         <select id="font" aria-label="Font"></select>
         <div class="editor-row">
           <input type="number" id="size" min="24" max="240" step="2" aria-label="Size">
           <input type="color" id="color" aria-label="Color">
-          <label class="toggle"><input type="checkbox" id="highlight"><span>Highlight</span></label>
+          <label class="toggle" id="highlight-toggle"><input type="checkbox" id="highlight"><span>Highlight</span></label>
           <input type="color" id="highlight-color" aria-label="Highlight color" disabled>
         </div>
         <button type="submit" id="apply">Apply</button>
