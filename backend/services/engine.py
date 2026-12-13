@@ -64,11 +64,15 @@ class Span:
     kind: str = "span"
 
 
-# Chorus anchor: the 1-2 lines at the start of a segment that a short-form edit can put on
-# screen (hype_beat's close-up phase). HOLD = how long the last word stays before the cut.
-ANCHOR_MIN, ANCHOR_MAX = 2.2, 4.5
+# Chorus anchor: the lyric stanza a short-form edit puts on screen (hype_beat's close-up
+# phase): every consecutive line of the chorus / hook unit starting at a line, until a section
+# boundary or a real musical pause. Lines are always kept whole (never cut mid-line or
+# mid-word). HOLD = how long the last word stays before the cut.
+ANCHOR_MIN = 2.2
+ANCHOR_MAX = 12.0  # ceiling for a 2-4 line stanza incl. the hold; a single longer line still counts
+ANCHOR_MAX_LINES = 4
 ANCHOR_HOLD = 0.8  # = text_overlay.BLOCK_HOLD: the lyric block clears exactly at the anchor end
-ANCHOR_LINE_GAP = 0.8
+ANCHOR_LINE_GAP = 1.5  # a longer pause between two lines ends the stanza
 
 
 def is_chorus_line(line: SongLine) -> bool:
@@ -78,35 +82,36 @@ def is_chorus_line(line: SongLine) -> bool:
 
 @dataclass
 class Anchor:
-    lines: list[SongLine]  # anchor lines; the last one may be cut at a word boundary
+    lines: list[SongLine]  # the stanza's lines, all complete
     start: float  # first word starts (t_chorus_start)
     end: float  # last word end + hold, at least ANCHOR_MIN after start (t_chorus_end)
-    words_end: float  # last shown word ends
+    words_end: float  # last word ends
     chorus: float  # share of anchor lines that are chorus lines
 
 
+def _line_end(line: SongLine) -> float:
+    return max(line.end, line.words[-1].end) if line.words else line.end
+
+
+def same_stanza(prev: SongLine, nxt: SongLine) -> bool:
+    """`nxt` continues `prev`'s stanza: same section and chorus-ness, no pause > ANCHOR_LINE_GAP."""
+    return (bool(nxt.words) and nxt.start - _line_end(prev) <= ANCHOR_LINE_GAP
+            and nxt.section == prev.section and is_chorus_line(nxt) == is_chorus_line(prev))
+
+
 def chorus_anchor(lines: list[SongLine]) -> Anchor | None:
-    """1-2 lines from the first of `lines` lasting ANCHOR_MIN..ANCHOR_MAX (with the hold)."""
+    """The stanza starting at the first of `lines`: following lines while they continue it
+    (same_stanza), up to ANCHOR_MAX_LINES lines / ANCHOR_MAX seconds with the hold."""
     if not lines or not lines[0].words:
         return None
-    first = lines[0]
-    budget = first.start + ANCHOR_MAX - ANCHOR_HOLD  # last word must end by then
-    chosen = [first]
-    if (len(lines) > 1 and lines[1].words and lines[1].start - first.end <= ANCHOR_LINE_GAP
-            and is_chorus_line(lines[1]) == is_chorus_line(first) and lines[1].end <= budget):
-        chosen.append(lines[1])
-    kept: list[SongLine] = []
-    for ln in chosen:
-        words = [w for w in ln.words if w.end <= budget]
-        if not words:
+    start = lines[0].words[0].start
+    kept = [lines[0]]
+    for ln in lines[1:]:
+        if (len(kept) >= ANCHOR_MAX_LINES or not same_stanza(kept[-1], ln)
+                or _line_end(ln) + ANCHOR_HOLD - start > ANCHOR_MAX):
             break
-        if len(words) < len(ln.words):  # cut at a word boundary
-            ln = replace(ln, text=" ".join(w.text for w in words), end=words[-1].end, words=words)
         kept.append(ln)
-    if not kept:
-        return None
-    words_end = max(kept[-1].end, kept[-1].words[-1].end)  # the lyric line ends there
-    start = kept[0].words[0].start
+    words_end = max(_line_end(ln) for ln in kept)
     end = max(words_end + ANCHOR_HOLD, start + ANCHOR_MIN)
     chorus = sum(is_chorus_line(ln) for ln in kept) / len(kept)
     return Anchor(kept, start, end, words_end, chorus)
@@ -138,13 +143,16 @@ def candidate_segments(song: SongMap) -> list[Span]:
 
 
 def anchor_segments(song: SongMap) -> list[Span]:
-    """One "anchor" segment per lyric line: the chorus anchor starting there (1-2 lines,
-    ANCHOR_MIN..ANCHOR_MAX). No minimum length, so a chorus followed by a pause counts too."""
+    """"Anchor" segments: the song cut into stanzas (chorus_anchor from the first line, then
+    from the line after it, ...), so every anchor starts where a stanza starts. No minimum
+    length, so a chorus followed by a pause counts too."""
     lines = sorted(song.lines, key=lambda ln: ln.start)
     out: list[Span] = []
-    for i in range(len(lines)):
+    i = 0
+    while i < len(lines):
         anchor = chorus_anchor(lines[i:])
         if anchor is None:
+            i += 1
             continue
         group = anchor.lines
         conf = sum(ln.confidence for ln in group) / len(group)
@@ -161,6 +169,7 @@ def anchor_segments(song: SongMap) -> list[Span]:
         }
         out.append(Span(0, group, anchor.start, anchor.end, 0.0, sorted({ln.section for ln in group}), features,
                         kind="anchor"))
+        i += len(group)
     return out
 
 

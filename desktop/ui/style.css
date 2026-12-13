@@ -197,9 +197,27 @@ video {
 }
 .editor input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
 .editor input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.editor input[type="color"]:disabled { opacity: 0.3; cursor: default; }
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--radius);
+  background: var(--field);
+  color: var(--muted, var(--text));
+  cursor: pointer;
+  user-select: none;
+  flex: 1;
+  min-width: 0;
+}
+.toggle input { accent-color: var(--text); margin: 0; cursor: pointer; }
+.toggle:has(input:checked) { color: var(--text); }
 
 .editor button {
-  flex: 1;
+  flex: none;
   height: 40px;
   border: 0;
   border-radius: var(--radius);

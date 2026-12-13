@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -230,26 +231,39 @@ def run_pipeline(job_id: str) -> None:
         current_stage, current_progress = "ingest", 5
         _set_status(job_id, "ingest", current_progress)
         timing.reset(d)
+        wall0 = time.perf_counter()
+        src = str(d / "source.mp4")
         with timing.stage(d, "ingest"):
-            ingest.create_proxies(str(d / "source.mp4"), str(d), params.get("audio_path"))
+            ingest.extract_audio(src, str(d), params.get("audio_path"))
+
+        # Two independent branches after the ~0.2 s audio extraction: Whisper / beats on
+        # audio.wav, and proxy -> shots -> Gemini tags on the video.
+        def audio_branch():
+            with timing.stage(d, "audio"):
+                return audio_analyzer.analyze_audio(
+                    str(d / "audio.wav"),
+                    extract_lyrics=True,
+                    # Optional pasted lyrics: Whisper only times them (see services/lyrics_align.py).
+                    lyrics_text=params.get("lyrics") or None,
+                )
+
+        def video_branch():
+            with timing.stage(d, "proxy"):
+                ingest.make_proxy(src, str(d))
+            with timing.stage(d, "vision"):
+                raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
+                return gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
 
         current_stage, current_progress = "audio", 20
         _set_status(job_id, "audio", current_progress)
-        with timing.stage(d, "audio"):
-            audio = audio_analyzer.analyze_audio(
-                str(d / "audio.wav"),
-                extract_lyrics=True,
-                # Optional pasted lyrics: Whisper only times them (see services/lyrics_align.py).
-                lyrics_text=params.get("lyrics") or None,
-            )
-        warnings.extend(audio.warnings)
-        _write(d / "audio_analysis.json", audio)
-
-        current_stage, current_progress = "vision", 40
-        _set_status(job_id, "vision", current_progress, warnings=warnings)
-        with timing.stage(d, "vision"):
-            raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
-            shots = gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            audio_job, video_job = pool.submit(audio_branch), pool.submit(video_branch)
+            audio = audio_job.result()
+            warnings.extend(audio.warnings)
+            _write(d / "audio_analysis.json", audio)
+            current_stage, current_progress = "vision", 40
+            _set_status(job_id, "vision", current_progress, warnings=warnings)
+            shots = video_job.result()
         _write(d / "shots.json", shots)
 
         current_stage, current_progress = "director", 65
@@ -302,7 +316,8 @@ def run_pipeline(job_id: str) -> None:
         with timing.stage(d, "render"), ThreadPoolExecutor(max_workers=system_resources.render_workers()) as pool:
             variants: list[VariantResult] = list(pool.map(render_one, specs))
         current_progress = 97
-        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d)))
+        timing.set_wall(d, time.perf_counter() - wall0)
+        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d), timing.wall(d)))
 
         _write_variants(d, variants)
         primary = variants[_primary_index(variants, params.get("template", "pov_concert_cut"))]

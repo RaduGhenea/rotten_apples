@@ -3,11 +3,19 @@
     POST /api/clips                          video + lyrics (text or file) -> job_id
     GET  /api/jobs/{id}/status               (main.py) progress while it runs
     GET  /api/jobs/{id}/clips                the finished clips, grouped by video type
-    POST /api/jobs/{id}/clips/{clip}/style   change a clip's text font/size/colour (re-renders it)
+    POST /api/jobs/{id}/clips/{clip}/style   change a clip's text font/size/colour/highlight (re-renders
+                                             only the text over the clip's base_clean.mp4)
     GET  /api/fonts                          font families installed on this computer
 
-Pipeline: ingest -> beats/energy -> shots (+ Gemini tags) -> lyrics x footage engine
-(song map, footage map, planner) -> render every clip into {job}/clips/{clip_id}/output.mp4.
+Pipeline (two branches in parallel after a ~0.2 s audio extraction):
+
+    audio.wav --+-- audio:  beats/energy -> song map (Demucs + MMS alignment)          --+
+                +-- video:  proxy -> shots (+ Gemini tags) -> quality samples           |
+                            -> footage map of the montage candidates (prefetch)         |
+    join: footage map of the footage under the chosen song parts -> planner -> render  <+
+
+Every clip is rendered into {job}/clips/{clip_id}/output.mp4 (+ base_clean.mp4 for fast
+text-style changes, see renderer.restyle_timeline).
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,8 +36,8 @@ from pydantic import BaseModel, Field
 
 import config
 from schemas import JobStatus
-from services import (audio_analyzer, gemini_ranker, ingest, renderer, system_fonts, system_resources, text_overlay,
-                      timing, visual_segmenter)
+from services import (audio_analyzer, gemini_ranker, ingest, moment_picker, renderer, song_map, system_fonts,
+                      system_resources, text_overlay, timing, visual_segmenter)
 
 log = logging.getLogger("clipper.clips")
 router = APIRouter()
@@ -42,6 +51,10 @@ class TextStyleOut(BaseModel):
     font_family: str
     size: int = Field(ge=24, le=240)
     color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    # Colour the word being sung (off: every word in `color`). Defaults keep older
+    # clips.json files and older clients valid.
+    highlight_enabled: bool = False
+    highlight_color: str = Field("#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
 
 
 class ClipOut(BaseModel):
@@ -94,36 +107,55 @@ def _decode_lyrics(raw: bytes) -> str:
 
 
 def run_clips_pipeline(job_id: str) -> None:
-    from services.kinetic_engine_job import make_clips  # heavy imports only when used
+    from services.kinetic_engine_job import make_clips, prefetch_footage  # heavy imports only when used
 
     d = config.job_dir(job_id)
     stage, progress = "ingest", 5
+    wall0 = time.perf_counter()
     try:
         params = json.loads((d / "job.json").read_text(encoding="utf-8"))
         _status(job_id, stage, progress)
         timing.reset(d)
+        src = str(d / "source.mp4")
         with timing.stage(d, "ingest"):
-            ingest.create_proxies(str(d / "source.mp4"), str(d), None)
+            ingest.extract_audio(src, str(d))
+
+        def audio_branch():
+            with timing.stage(d, "audio"):
+                audio = audio_analyzer.analyze_audio(str(d / "audio.wav"), extract_lyrics=False)
+            _write(d / "audio_analysis.json", audio.model_dump_json(indent=2))
+            with timing.stage(d, "song_map"):
+                song = song_map.build_song_map(str(d / "audio.wav"), params["lyrics"], audio.beats, str(d))
+            return audio, song
+
+        def video_branch():
+            with timing.stage(d, "proxy"):
+                ingest.make_proxy(src, str(d))
+            _status(job_id, "vision", 30)
+            with timing.stage(d, "vision"):
+                raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
+                # VISION_PROVIDER=qwen: no Gemini tagging; Qwen's shot descriptions provide the tags.
+                shots = gemini_ranker.rank_shots(raw_shots, str(d), "", use_gemini=config.VISION_PROVIDER != "qwen")
+            _write(d / "shots.json", shots.model_dump_json(indent=2))
+            with timing.stage(d, "quality"):
+                quality = moment_picker.load_or_sample(str(d), list(shots.shots))
+            with timing.stage(d, "footage_map"):
+                prefetch_footage(d, shots, quality)
+            return shots, quality
 
         stage, progress = "audio", 15
         _status(job_id, stage, progress)
-        with timing.stage(d, "audio"):
-            audio = audio_analyzer.analyze_audio(str(d / "audio.wav"), extract_lyrics=False)
-        _write(d / "audio_analysis.json", audio.model_dump_json(indent=2))
-
-        stage, progress = "vision", 30
-        _status(job_id, stage, progress)
-        with timing.stage(d, "vision"):
-            raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
-            # VISION_PROVIDER=qwen: no Gemini tagging; Qwen's shot descriptions provide the tags.
-            shots = gemini_ranker.rank_shots(raw_shots, str(d), "", use_gemini=config.VISION_PROVIDER != "qwen")
-        _write(d / "shots.json", shots.model_dump_json(indent=2))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            audio_job, video_job = pool.submit(audio_branch), pool.submit(video_branch)
+            audio, song = audio_job.result()
+            shots, quality = video_job.result()
 
         stage, progress = "director", 45
         _status(job_id, stage, progress)
-        # song_map / footage_map / planner timings are recorded inside make_clips
+        # footage_map (the rest) / planner timings are recorded inside make_clips
         clips = make_clips(job_id=job_id, job_dir=d, audio=audio, shots=shots, lyrics_text=params["lyrics"],
-                           audio_source="source.mp4", has_master=False, count=params["count"])
+                           audio_source="source.mp4", has_master=False, count=params["count"],
+                           song=song, quality=quality)
 
         from strategies import all_strategies
 
@@ -154,7 +186,8 @@ def run_clips_pipeline(job_id: str) -> None:
         # 1 render at a time on <=16 GB machines (4K decoders), 2 from 24 GB.
         with timing.stage(d, "render"), ThreadPoolExecutor(max_workers=system_resources.render_workers()) as pool:
             out: list[ClipOut] = list(pool.map(render, clips))
-        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d)))
+        timing.set_wall(d, time.perf_counter() - wall0)
+        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d), timing.wall(d)))
         present = {c.type for c in out}
         types = [TypeOut(id=s.id, label=s.label) for s in all_strategies() if s.id in present]
         _write(d / "clips.json", ClipsOut(job_id=job_id, types=types, clips=out).model_dump_json(indent=2))
@@ -222,12 +255,15 @@ def set_clip_style(job_id: str, clip_id: str, body: TextStyleOut) -> ClipOut:
         if clip is None:
             raise HTTPException(404, "Unknown clip")
         c_dir = config.job_dir(job_id) / "clips" / clip_id
-        _write(c_dir / "text_style.json", json.dumps({"font_path": font, "size": body.size, "color": body.color}))
+        _write(c_dir / "text_style.json", json.dumps({
+            "font_path": font, "size": body.size, "color": body.color,
+            "highlight_enabled": body.highlight_enabled, "highlight_color": body.highlight_color,
+        }))
         from schemas import Timeline
 
         timeline = Timeline.model_validate_json((c_dir / "timeline.json").read_text(encoding="utf-8"))
         try:
-            renderer.render_timeline(timeline, str(c_dir))
+            renderer.restyle_timeline(timeline, str(c_dir))
         except Exception as exc:  # noqa: BLE001
             log.exception("Re-render with new text style failed for %s/%s", job_id, clip_id)
             raise HTTPException(500, f"Render failed: {exc}") from exc

@@ -15,10 +15,20 @@ Renders a canonical `Timeline` into `{job_dir}/output.mp4` (1080x1920, 30fps, H.
   - EU AI Act Art. 9.2: `"AI-Assisted Edit"` visual badge + MP4 container metadata.
   - All text is drawn by services/text_overlay.py (Pillow PNGs composited with `overlay`), so
     no drawtext/libass FFmpeg build is required.
+  - H.264 via the platform's hardware encoder when it works (h264_videotoolbox on macOS,
+    h264_nvenc on NVIDIA), else libx264 (system_resources.video_encoder; VIDEO_ENCODER env).
+  - Fast re-style: the full render also writes `base_clean.mp4` (cut, cropped and graded, no
+    text) in the clip folder; a text-style change (restyle_timeline) only overlays the new
+    text on it and copies the audio track, without decoding source.mp4 again.
+  - hype_beat cut sound: the file in <repo>/sound_effects/ (or HYPE_CUT_SFX) is mixed in at
+    every Timeline.sfx_timestamps point (`adelay` + `amix ... normalize=0`, so the song keeps
+    its level, then a transparent `alimiter` at 0.95).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -26,7 +36,9 @@ import subprocess
 import uuid
 from pathlib import Path
 
+import config
 from schemas import Clip, Timeline
+from services import system_resources
 from services.text_overlay import build_overlay_stream
 
 log = logging.getLogger("clipper.renderer")
@@ -36,6 +48,79 @@ TARGET_HEIGHT = 1920
 TARGET_FPS = 30
 AUDIO_FADE_IN_SEC = 0.05
 AUDIO_FADE_OUT_SEC = 0.10
+
+# Encoder settings. VideoToolbox -q:v 65 measured equal to libx264 -crf 23 (SSIM 0.9815 vs
+# 0.9814 against a lossless render of the same 10 s cut, smaller file, ~1.5x faster).
+# base_clean.mp4 is an intermediate that is encoded again on re-style: much higher quality.
+_ENCODER_ARGS = {
+    "h264_videotoolbox": {"final": ["-q:v", "65"], "base": ["-q:v", "88"]},
+    "h264_nvenc": {"final": ["-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+                   "base": ["-preset", "p5", "-rc", "vbr", "-cq", "12", "-b:v", "0"]},
+    "libx264": {"final": ["-preset", "veryfast", "-crf", "23"], "base": ["-preset", "veryfast", "-crf", "12"]},
+}
+# Re-style (interactive text edits): libx264 ultrafast at CRF 18 measured the same SSIM as the
+# final encoders (0.9712 vs 0.9715 against a lossless reference) in 1.1 s instead of 1.95 s
+# for a 12.7 s clip on an M3 (its single media engine caps VideoToolbox at ~195 fps at
+# 1080x1920); the price is a bigger file (~12 Mbit/s).
+RESTYLE_ARGS = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p"]
+BASE_NAME = "base_clean.mp4"
+BASE_META = "base_clean.json"
+SFX_EXTS = (".mp3", ".wav", ".m4a", ".ogg")
+SFX_LIMIT = 0.95
+
+
+def video_args(kind: str = "final") -> list[str]:
+    enc = system_resources.video_encoder()
+    return ["-c:v", enc, *_ENCODER_ARGS.get(enc, _ENCODER_ARGS["libx264"])[kind], "-pix_fmt", "yuv420p"]
+
+
+# --- cut sound effect -----------------------------------------------------------------
+
+_AUDIO_MAGIC = ((b"ID3", "mp3"), (b"\xff\xfb", "mp3"), (b"\xff\xf3", "mp3"), (b"\xff\xf2", "mp3"),
+                (b"OggS", "ogg"), (b"fLaC", "flac"))
+_SFX_WARNED = False
+
+
+def _sniff_audio(path: Path) -> str | None:
+    """Audio container from the file's first bytes (files are sometimes saved with a wrong
+    extension, e.g. an MP3 named .jpeg): FFmpeg format name, or None."""
+    try:
+        head = path.read_bytes()[:12]
+    except OSError:
+        return None
+    for magic, fmt in _AUDIO_MAGIC:
+        if head.startswith(magic):
+            return fmt
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if head[4:8] == b"ftyp":
+        return "mov"
+    return None
+
+
+def find_cut_sfx() -> tuple[Path, str | None] | None:
+    """(path, forced FFmpeg input format or None) of the hype_beat cut sound: HYPE_CUT_SFX, else
+    the first audio file in <repo>/sound_effects/ (by extension, then by content)."""
+    global _SFX_WARNED
+    env = os.getenv("HYPE_CUT_SFX", "").strip()
+    if env:
+        path = Path(env).expanduser()
+        if path.is_file():
+            return path, None if path.suffix.lower() in SFX_EXTS else _sniff_audio(path)
+        log.warning("HYPE_CUT_SFX=%s does not exist", env)
+    folder = config.REPO_ROOT / "sound_effects"
+    files = sorted(p for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
+    for p in files:
+        if p.suffix.lower() in SFX_EXTS:
+            return p, None
+    for p in files:
+        fmt = _sniff_audio(p)
+        if fmt:
+            return p, fmt
+    if not _SFX_WARNED:
+        _SFX_WARNED = True
+        log.warning("No sound effect in %s (or HYPE_CUT_SFX): hype_beat cuts render without it", folder)
+    return None
 
 
 def _search_roots(job_path: Path) -> tuple[Path, ...]:
@@ -215,8 +300,10 @@ def _build_render_command(
     level: str,
     duration_cache: dict[Path, float | None],
     scratch: Path | None = None,
+    base_path: Path | None = None,
 ) -> list[str]:
-    """Build the FFmpeg command for one render attempt."""
+    """Build the FFmpeg command for one render attempt. `base_path` (full level only): also
+    write the cut + graded video without text there (second output of the same pass)."""
     def get_duration(p: Path) -> float | None:
         if p not in duration_cache:
             duration_cache[p] = _probe_duration(p)
@@ -288,6 +375,10 @@ def _build_render_command(
         )
         current_v = "graded"
 
+    write_base = base_path is not None and level == "full"
+    if write_base:
+        filter_parts.append(f"[{current_v}]split=2[vbase][vmain]")
+        current_v = "vmain"
     final_v = f"[{current_v}]"
     if level == "full":
         # Hook, lyrics and AI badge are Pillow-drawn PNGs (see text_overlay.py): one image
@@ -341,17 +432,41 @@ def _build_render_command(
             if slice_dur >= 0.05:
                 audio_input_idx = next_input
                 cmd.extend(["-i", str(audio_src)])
+                next_input += 1
                 fade_in = min(AUDIO_FADE_IN_SEC, slice_dur * 0.25)
                 fade_out = min(AUDIO_FADE_OUT_SEC, slice_dur * 0.25)
                 fade_out_st = max(0.0, slice_dur - fade_out)
-                filter_parts.append(
+                master = (
                     f"[{audio_input_idx}:a:0]"
                     f"atrim=start={audio_start:.4f}:duration={slice_dur:.4f},"
                     f"asetpts=PTS-STARTPTS,"
                     f"aresample=48000:async=1:first_pts=0,"
                     f"afade=t=in:st=0:d={fade_in:.3f},"
-                    f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f}[aout]"
+                    f"afade=t=out:st={fade_out_st:.4f}:d={fade_out:.3f}"
                 )
+                hits = [t for t in timeline.sfx_timestamps if 0.0 <= t < slice_dur - 0.01]
+                sfx = find_cut_sfx() if hits and level != "plain" else None
+                if sfx is not None:
+                    path, fmt = sfx
+                    cmd.extend((["-f", fmt] if fmt else []) + ["-i", str(path)])
+                    sfx_idx = next_input
+                    next_input += 1
+                    stereo = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+                    labels = "".join(f"[sfx{k}]" for k in range(len(hits)))
+                    filter_parts.append(f"{master},{stereo}[amaster]")
+                    filter_parts.append(f"[{sfx_idx}:a:0]{stereo},asplit={len(hits)}{labels}")
+                    for k, t in enumerate(hits):
+                        ms = round(t * 1000)
+                        filter_parts.append(f"[sfx{k}]adelay={ms}|{ms}[hit{k}]")
+                    # normalize=0: amix must not divide the song by the number of inputs;
+                    # the limiter only touches peaks above SFX_LIMIT (no auto gain).
+                    filter_parts.append(
+                        "[amaster]" + "".join(f"[hit{k}]" for k in range(len(hits)))
+                        + f"amix=inputs={len(hits) + 1}:duration=first:dropout_transition=0:normalize=0,"
+                        f"alimiter=limit={SFX_LIMIT}:level=false:latency=true[aout]"
+                    )
+                else:
+                    filter_parts.append(f"{master}[aout]")
                 audio_map = "[aout]"
         elif audio_src is not None:
             log.warning("Audio source %s has no audio stream; rendering silent video.", audio_src)
@@ -362,21 +477,20 @@ def _build_render_command(
     else:
         cmd.append("-an")
 
-    cmd.extend(
-        [
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-            "-r", str(TARGET_FPS), "-movflags", "+faststart", "-shortest",
-        ]
-    )
-    if timeline.ai_disclosure_badge:
-        cmd.extend(
-            [
-                "-metadata", "comment=AI-Assisted Edit",
-                "-metadata", "description=AI-Assisted Edit (HACKSTAGE 2026)",
-            ]
-        )
+    cmd.extend([*video_args("final"), "-r", str(TARGET_FPS), "-movflags", "+faststart", "-shortest"])
+    cmd.extend(_disclosure(timeline))
     cmd.append(str(out_path))
+    if write_base:
+        cmd.extend(["-map", "[vbase]", "-an", *video_args("base"), "-r", str(TARGET_FPS),
+                    "-movflags", "+faststart", str(base_path)])
     return cmd
+
+
+def _disclosure(timeline: Timeline) -> list[str]:
+    """EU AI Act: the "AI-Assisted Edit" label in the MP4 container metadata."""
+    if not timeline.ai_disclosure_badge:
+        return []
+    return ["-metadata", "comment=AI-Assisted Edit", "-metadata", "description=AI-Assisted Edit (HACKSTAGE 2026)"]
 
 
 def _check_timeline_drift(clips: list[Clip]) -> None:
@@ -401,8 +515,15 @@ def _check_timeline_drift(clips: list[Clip]) -> None:
 RENDER_LEVELS = ("full", "no_text", "plain", "video_only")
 
 
+def _base_key(timeline: Timeline) -> str:
+    """What base_clean.mp4 depends on: everything but the text (lyrics, hook, style)."""
+    body = timeline.model_dump(include={"template", "audio", "clips"})
+    return hashlib.sha1(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
 def render_timeline(timeline: Timeline, job_dir: str) -> str:
-    """Render `{job_dir}/output.mp4` from a canonical `Timeline` and return its path."""
+    """Render `{job_dir}/output.mp4` from a canonical `Timeline` and return its path
+    (also `{job_dir}/base_clean.mp4`, the same edit without text, for restyle_timeline)."""
     job_path = Path(job_dir)
     job_path.mkdir(parents=True, exist_ok=True)
     output_path = job_path / "output.mp4"
@@ -415,12 +536,16 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
 
     duration_cache: dict[Path, float | None] = {}
     errors: list[str] = []
+    base_path, meta_path = job_path / BASE_NAME, job_path / BASE_META
+    meta_path.unlink(missing_ok=True)
     for level in RENDER_LEVELS:
         tag = uuid.uuid4().hex[:8]
         tmp_path = job_path / f".output.{tag}.tmp.mp4"
+        tmp_base = job_path / f".base.{tag}.tmp.mp4"
         scratch = job_path / f".segments.{tag}"
         try:
-            cmd = _build_render_command(timeline, clips, job_path, tmp_path, level, duration_cache, scratch)
+            cmd = _build_render_command(timeline, clips, job_path, tmp_path, level, duration_cache, scratch,
+                                        base_path=tmp_base)
             log.info("Render attempt '%s': %d clips -> %s", level, len(clips), output_path)
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
@@ -428,6 +553,10 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                 raise RuntimeError("ffmpeg produced no output")
             os.replace(tmp_path, output_path)
+            if tmp_base.is_file() and tmp_base.stat().st_size > 0:
+                os.replace(tmp_base, base_path)
+                meta_path.write_text(json.dumps({"key": _base_key(timeline), "total": _total(clips, timeline)}),
+                                     encoding="utf-8")
             if level != "full":
                 log.warning("Rendered with fallback level '%s' (earlier attempts failed).", level)
             return str(output_path)
@@ -436,6 +565,47 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
             errors.append(f"[{level}] {exc}")
         finally:
             tmp_path.unlink(missing_ok=True)
+            tmp_base.unlink(missing_ok=True)
             shutil.rmtree(scratch, ignore_errors=True)
 
     raise RuntimeError("All render attempts failed:\n" + "\n".join(errors))
+
+
+def _total(clips: list[Clip], timeline: Timeline) -> float:
+    return round(sum(c.out_sec - c.in_sec for c in clips), 4)
+
+
+def restyle_timeline(timeline: Timeline, job_dir: str) -> str:
+    """Re-render `{job_dir}/output.mp4` after a text-style change: the new text over
+    base_clean.mp4, the audio track copied from the current output (song + cut sounds are
+    unchanged). Falls back to a full render when the base is missing or from another edit."""
+    job_path = Path(job_dir)
+    output_path, base_path, meta_path = job_path / "output.mp4", job_path / BASE_NAME, job_path / BASE_META
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    if meta.get("key") != _base_key(timeline) or not base_path.is_file() or not output_path.is_file():
+        log.info("No matching base_clean.mp4 in %s: full render", job_path)
+        return render_timeline(timeline, job_dir)
+
+    playlist = build_overlay_stream(timeline, job_path, float(meta["total"]))
+    tmp_path = job_path / f".output.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(base_path)]
+    if playlist is not None:
+        cmd += ["-f", "concat", "-safe", "0", "-i", str(playlist), "-i", str(output_path),
+                "-filter_complex", "[1:v]format=rgba,setpts=PTS-STARTPTS[txt];"
+                "[0:v][txt]overlay=0:0:eof_action=pass:format=auto[vout]", "-map", "[vout]", "-map", "2:a?"]
+    else:
+        cmd += ["-i", str(output_path), "-map", "0:v", "-map", "1:a?"]
+    cmd += ["-c:a", "copy", *RESTYLE_ARGS, "-r", str(TARGET_FPS), "-movflags", "+faststart",
+            *_disclosure(timeline), str(tmp_path)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            log.error("Re-style render failed (exit %s): %s", proc.returncode, proc.stderr.strip())
+            return render_timeline(timeline, job_dir)
+        os.replace(tmp_path, output_path)
+        return str(output_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)

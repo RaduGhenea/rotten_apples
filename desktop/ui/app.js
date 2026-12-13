@@ -14,7 +14,12 @@ const editor = $("editor");
 const fontSel = $("font");
 const sizeIn = $("size");
 const colorIn = $("color");
+const highlightIn = $("highlight");
+const highlightColorIn = $("highlight-color");
 const applyBtn = $("apply");
+
+// The preset's own highlight colour, offered when the highlight is switched on.
+const PRESET_HIGHLIGHT = { cyan_pop: "#00e5ff", gold_center: "#ffd400", red_impact: "#ff2424" };
 
 const STAGES = {
   ingest: "Preparing",
@@ -226,10 +231,20 @@ async function fillEditor(clip) {
   fontSel.value = clip.text_style.font_family;
   sizeIn.value = clip.text_style.size;
   colorIn.value = clip.text_style.color;
+  highlightIn.checked = Boolean(clip.text_style.highlight_enabled);
+  highlightColorIn.value = clip.text_style.highlight_color || "#ffffff";
+  highlightColorIn.disabled = !highlightIn.checked;
   fontSel.style.fontFamily = `"${fontSel.value}"`;
 }
 
 fontSel.addEventListener("change", () => (fontSel.style.fontFamily = `"${fontSel.value}"`));
+
+highlightIn.addEventListener("change", () => {
+  highlightColorIn.disabled = !highlightIn.checked;
+  if (highlightIn.checked && highlightColorIn.value.toLowerCase() === colorIn.value.toLowerCase()) {
+    highlightColorIn.value = PRESET_HIGHLIGHT[current?.style] || "#00e5ff";
+  }
+});
 
 editor.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -245,6 +260,8 @@ editor.addEventListener("submit", async (e) => {
         font_family: fontSel.value,
         size: Math.max(24, Math.min(240, Number(sizeIn.value) || clip.text_style.size)),
         color: colorIn.value,
+        highlight_enabled: highlightIn.checked,
+        highlight_color: highlightColorIn.value,
       }),
     });
     Object.assign(clip, updated);

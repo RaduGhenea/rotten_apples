@@ -70,6 +70,8 @@ export interface Timeline {
   overlay_hook: { text: string; start: number; end: number; y_pos: number } | null;
   lyrics: { text: string; start: number; end: number }[];
   clips: Clip[];
+  /** Timeline seconds of the cut sound effect (hype_beat build-up); empty/absent = none. */
+  sfx_timestamps?: number[];
 }
 
 export interface JobStatus {
