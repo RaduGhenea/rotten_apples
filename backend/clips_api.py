@@ -19,6 +19,7 @@ import re
 import shutil
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
@@ -26,7 +27,8 @@ from pydantic import BaseModel, Field
 
 import config
 from schemas import JobStatus
-from services import audio_analyzer, gemini_ranker, ingest, renderer, system_fonts, text_overlay, visual_segmenter
+from services import (audio_analyzer, gemini_ranker, ingest, renderer, system_fonts, system_resources, text_overlay,
+                      timing, visual_segmenter)
 
 log = logging.getLogger("clipper.clips")
 router = APIRouter()
@@ -99,45 +101,60 @@ def run_clips_pipeline(job_id: str) -> None:
     try:
         params = json.loads((d / "job.json").read_text(encoding="utf-8"))
         _status(job_id, stage, progress)
-        ingest.create_proxies(str(d / "source.mp4"), str(d), None)
+        timing.reset(d)
+        with timing.stage(d, "ingest"):
+            ingest.create_proxies(str(d / "source.mp4"), str(d), None)
 
         stage, progress = "audio", 15
         _status(job_id, stage, progress)
-        audio = audio_analyzer.analyze_audio(str(d / "audio.wav"), extract_lyrics=False)
+        with timing.stage(d, "audio"):
+            audio = audio_analyzer.analyze_audio(str(d / "audio.wav"), extract_lyrics=False)
         _write(d / "audio_analysis.json", audio.model_dump_json(indent=2))
 
         stage, progress = "vision", 30
         _status(job_id, stage, progress)
-        raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
-        # VISION_PROVIDER=qwen: no Gemini tagging; Qwen's shot descriptions provide the tags.
-        shots = gemini_ranker.rank_shots(raw_shots, str(d), "", use_gemini=config.VISION_PROVIDER != "qwen")
+        with timing.stage(d, "vision"):
+            raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
+            # VISION_PROVIDER=qwen: no Gemini tagging; Qwen's shot descriptions provide the tags.
+            shots = gemini_ranker.rank_shots(raw_shots, str(d), "", use_gemini=config.VISION_PROVIDER != "qwen")
         _write(d / "shots.json", shots.model_dump_json(indent=2))
 
         stage, progress = "director", 45
         _status(job_id, stage, progress)
+        # song_map / footage_map / planner timings are recorded inside make_clips
         clips = make_clips(job_id=job_id, job_dir=d, audio=audio, shots=shots, lyrics_text=params["lyrics"],
                            audio_source="source.mp4", has_master=False, count=params["count"])
 
         from strategies import all_strategies
 
-        stage = "render"
-        out: list[ClipOut] = []
-        for i, clip in enumerate(clips):
-            progress = 70 + round(28 * i / max(1, len(clips)))
-            _status(job_id, stage, progress)
+        stage, progress = "render", 70
+        _status(job_id, stage, progress)
+        done = 0
+        progress_lock = threading.Lock()
+
+        def render(clip) -> ClipOut:
+            nonlocal done
             c_dir = d / "clips" / clip.clip_id
             c_dir.mkdir(parents=True, exist_ok=True)
             _write(c_dir / "timeline.json", clip.timeline.model_dump_json(indent=2))
             renderer.render_timeline(clip.timeline, str(c_dir))
+            with progress_lock:
+                done += 1
+                _status(job_id, "render", 70 + round(28 * done / max(1, len(clips))))
             tl = clip.timeline
-            out.append(ClipOut(
+            return ClipOut(
                 clip_id=clip.clip_id, type=clip.strategy, video_url=f"/static/{job_id}/clips/{clip.clip_id}/output.mp4",
                 start=tl.audio.start, end=tl.audio.end, duration=round(tl.audio.end - tl.audio.start, 3),
                 style=clip.style_preset, description=clip.plan.description,
                 text_style=TextStyleOut(font_family=system_fonts.DEFAULT_FAMILY,
                                         size=text_overlay.lyric_size(clip.style_preset), color="#ffffff"),
                 lyrics=[ln.text for ln in tl.lyrics],
-            ))
+            )
+
+        # 1 render at a time on <=16 GB machines (4K decoders), 2 from 24 GB.
+        with timing.stage(d, "render"), ThreadPoolExecutor(max_workers=system_resources.render_workers()) as pool:
+            out: list[ClipOut] = list(pool.map(render, clips))
+        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d)))
         present = {c.type for c in out}
         types = [TypeOut(id=s.id, label=s.label) for s in all_strategies() if s.id in present]
         _write(d / "clips.json", ClipsOut(job_id=job_id, types=types, clips=out).model_dump_json(indent=2))

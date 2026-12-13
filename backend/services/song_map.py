@@ -32,6 +32,8 @@ from pathlib import Path
 
 import numpy as np
 
+from services.system_resources import is_device_failure, torch_device
+
 log = logging.getLogger("clipper.song_map")
 
 MMS_MODEL_ID = "MahmoudAshraf/mms-300m-1130-forced-aligner"
@@ -87,6 +89,7 @@ class SongLine:
     end: float
     confidence: float
     words: list[SongWord] = field(default_factory=list)
+    repeats: bool = False  # unlabelled chorus found by the repeat heuristic (see mark_repeats)
 
 
 @dataclass
@@ -122,6 +125,7 @@ class SheetLine:
     text: str
     section: str
     words: list[str]
+    repeats: bool = False
 
 
 def _section_of(header: str) -> str:
@@ -151,6 +155,7 @@ def parse_sheet(lyrics_text: str) -> list[SheetLine]:
         words = [w for w in words if romanize(w)]
         if words:
             lines.append(SheetLine(len(lines), " ".join(words), section, words))
+    mark_repeats(lines)
     if all(ln.section == "unknown" for ln in lines):
         counts: dict[str, int] = {}
         for ln in lines:
@@ -158,6 +163,35 @@ def parse_sheet(lyrics_text: str) -> list[SheetLine]:
         for ln in lines:
             ln.section = "chorus" if counts[_norm_line(ln.text)] > 1 else "verse"
     return lines
+
+
+REPEAT_LINE_MIN = 3  # a single line sung this many times or more is a hook
+
+
+def mark_repeats(lines: list[SheetLine]) -> None:
+    """Chorus hooks in lines without a section header (section "unknown").
+
+    Lines are compared normalised (lowercase, no diacritics or punctuation). Line i is a hook
+    when the consecutive pair (line i, line i+1) occurs again elsewhere in the sheet (a
+    repeated 2-line block: the second line is a hook too), or when the line on its own
+    occurs REPEAT_LINE_MIN+ times. Lines under an explicit header (verse, pre-chorus, ...)
+    keep their header's meaning and are never flagged."""
+    norm = [_norm_line(ln.text) for ln in lines]
+    pairs: dict[tuple[str, str], list[int]] = {}
+    for i in range(len(norm) - 1):
+        pairs.setdefault((norm[i], norm[i + 1]), []).append(i)
+    counts: dict[str, int] = {}
+    for n in norm:
+        counts[n] = counts.get(n, 0) + 1
+    flagged = [counts[n] >= REPEAT_LINE_MIN for n in norm]
+    for starts in pairs.values():
+        # the pair must occur at least twice without the two occurrences sharing a line
+        # ("a a a" is one line repeated, not a repeated pair)
+        if len(starts) >= 2 and starts[-1] - starts[0] >= 2:
+            for i in starts:
+                flagged[i] = flagged[i + 1] = True
+    for ln, flag in zip(lines, flagged):
+        ln.repeats = flag and ln.section == "unknown"
 
 
 def romanize(word: str) -> str:
@@ -178,17 +212,18 @@ def _load_model():
     global _MODEL
     with _MODEL_LOCK:
         if _MODEL is None:
-            import torch
             from transformers import AutoModelForCTC, AutoTokenizer
 
             source = str(MMS_MODEL_DIR) if (MMS_MODEL_DIR / "model.safetensors").is_file() else MMS_MODEL_ID
             tokenizer = AutoTokenizer.from_pretrained(source)
             model = AutoModelForCTC.from_pretrained(source).eval()
-            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            device = torch_device()  # cuda > mps > cpu
             try:
                 model = model.to(device)
-            except Exception:  # noqa: BLE001 - fall back to CPU on any MPS problem
+            except Exception as exc:  # noqa: BLE001 - fall back to CPU on any GPU problem
+                log.warning("MMS aligner cannot use %s (%s); using the CPU", device, exc)
                 device = "cpu"
+                model = model.to(device)
             _MODEL = (model, tokenizer, device)
     return _MODEL
 
@@ -196,6 +231,8 @@ def _load_model():
 def emissions(audio: np.ndarray) -> tuple[np.ndarray, dict[str, int], int, float]:
     """Per-frame log-probabilities (T x V), the character vocabulary, blank id, frame seconds."""
     import torch
+
+    global _MODEL
 
     model, tokenizer, device = _load_model()
     vocab = tokenizer.get_vocab()
@@ -208,9 +245,22 @@ def emissions(audio: np.ndarray) -> tuple[np.ndarray, dict[str, int], int, float
     frame_sec = None
     for start in range(0, len(audio), chunk):
         a0, a1 = max(0, start - ctx), min(len(audio), start + chunk + ctx)
-        x = torch.from_numpy(audio[a0:a1].astype(np.float32))[None].to(device)
-        with torch.inference_mode():
-            logits = model(x).logits[0].float()
+        x = torch.from_numpy(audio[a0:a1].astype(np.float32))[None]
+        try:
+            with torch.inference_mode():
+                logits = model(x.to(device)).logits[0].float()
+        except Exception as exc:  # noqa: BLE001 - GPU out of memory / missing CUDA libs: CPU
+            if device == "cpu" or not is_device_failure(exc):
+                raise
+            log.warning("MMS aligner failed on %s (%s); continuing on the CPU", device, exc)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            device = "cpu"
+            model = model.to(device)
+            with _MODEL_LOCK:
+                _MODEL = (model, tokenizer, device)
+            with torch.inference_mode():
+                logits = model(x).logits[0].float()
         lp = torch.log_softmax(logits, dim=-1).cpu().numpy()
         if frame_sec is None:
             frame_sec = (a1 - a0) / SAMPLE_RATE / lp.shape[0]
@@ -445,7 +495,7 @@ def _lines_from_path(
             conf = float(np.mean(char_lp))
             if enough and span <= MAX_SEC_PER_CHAR * max(n_chars, 1) and conf >= MIN_LINE_CONFIDENCE:
                 out.append(SongLine(
-                    index=sheet[li].index, text=sheet[li].text, section=sheet[li].section,
+                    index=sheet[li].index, text=sheet[li].text, section=sheet[li].section, repeats=sheet[li].repeats,
                     start=song_words[0].start, end=song_words[-1].end, confidence=round(conf, 3),
                     words=song_words,
                 ))
@@ -525,17 +575,29 @@ def separate_vocals(wav_path: str, cache_path: Path | None = None) -> np.ndarray
         if _DEMUCS is None:
             _DEMUCS = get_model("htdemucs").eval()
         model = _DEMUCS
-        y, _ = librosa.load(wav_path, sr=model.samplerate, mono=False)
+        from services import audio_io
+
+        y, _ = audio_io.load(wav_path, sr=model.samplerate, mono=False)
         y = np.atleast_2d(y)
         if y.shape[0] == 1:
             y = np.vstack([y, y])
         wav = torch.from_numpy(y[:2].astype(np.float32))
         ref = wav.mean(0)
         mean, std = ref.mean(), ref.std() + 1e-8
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
-        with torch.inference_mode():
-            out = apply_model(model, ((wav - mean) / std)[None], device=device, split=True,
-                              overlap=0.25, progress=False)[0]
+        device = torch_device()  # cuda > mps > cpu
+        try:
+            with torch.inference_mode():
+                out = apply_model(model, ((wav - mean) / std)[None], device=device, split=True,
+                                  overlap=0.25, progress=False)[0]
+        except Exception as exc:  # noqa: BLE001 - GPU out of memory / missing CUDA libs: CPU
+            if device == "cpu" or not is_device_failure(exc):
+                raise
+            log.warning("Demucs failed on %s (%s); separating on the CPU", device, exc)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            with torch.inference_mode():
+                out = apply_model(model.cpu(), ((wav - mean) / std)[None], device="cpu", split=True,
+                                  overlap=0.25, progress=False)[0]
         vocals = (out[model.sources.index("vocals")] * std + mean).mean(0).cpu().numpy()
         vocals16 = librosa.resample(vocals, orig_sr=model.samplerate, target_sr=SAMPLE_RATE).astype(np.float32)
     except Exception as exc:  # noqa: BLE001 - separation is an enhancement, never a requirement
@@ -564,12 +626,18 @@ def build_song_map(wav_path: str, lyrics_text: str, beats: list[float], job_dir:
     cache = Path(job_dir) / "song_map.json" if job_dir else None
     if cache and cache.is_file():
         try:
-            return SongMap.from_json(cache.read_text(encoding="utf-8"))
+            song = SongMap.from_json(cache.read_text(encoding="utf-8"))
+            # maps cached before the repeat heuristic existed: flag the hooks from the sheet
+            sheet = {ln.index: ln for ln in parse_sheet(lyrics_text)}
+            for line in song.lines:
+                if line.index in sheet and sheet[line.index].text == line.text:
+                    line.repeats = sheet[line.index].repeats
+            return song
         except (ValueError, TypeError, KeyError):
             pass
-    import librosa
+    from services import audio_io
 
-    audio, _ = librosa.load(wav_path, sr=SAMPLE_RATE, mono=True)
+    audio, _ = audio_io.load(wav_path, sr=SAMPLE_RATE, mono=True)
     vocals = separate_vocals(wav_path, Path(job_dir) / "vocals_16k.npy" if job_dir else None)
     lines = align_lines(audio, lyrics_text, vocals=vocals)
     song = SongMap(

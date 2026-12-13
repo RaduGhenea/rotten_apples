@@ -15,6 +15,8 @@ Kinetic lyric presets (Timeline.style_preset):
     condensed sans in the upper-middle of the frame; the word being sung is electric cyan.
   - `gold_center`: the whole phrase is shown centred mid-frame in bold uppercase; upcoming
     words are translucent, the word being sung is gold, sung words are white (karaoke).
+  - `red_impact` (hype_beat): heavy uppercase words centred mid-frame with a black outline,
+    revealed one by one; the word being sung is red, sung words are white.
 """
 
 from __future__ import annotations
@@ -52,9 +54,16 @@ GOLD_WEIGHT = 700
 GOLD_TOP = 0.42 * H
 GOLD_MAX_CHARS_PER_LINE = 16
 
+# red_impact preset
+RED_SIZE = 100
+RED_WEIGHT = 900
+RED_MAX_CHARS_PER_LINE = 14
+RED_STROKE = 4
+
 WHITE = (255, 255, 255, 255)
 CYAN = (0, 229, 255, 255)
 GOLD = (255, 212, 0, 255)
+RED = (255, 36, 36, 255)
 UPCOMING = (255, 255, 255, 110)
 
 HOOK_SIZE = 62
@@ -167,9 +176,11 @@ def _analysis_path(job_path: Path) -> Path | None:
     return _job_file(job_path, "audio_analysis.json")
 
 
-def _words_from_song_map(job_path: Path, audio_start: float, audio_end: float) -> list[TimedWord]:
+def _words_from_song_map(job_path: Path, audio_start: float, audio_end: float,
+                         within: tuple[float, float] | None = None) -> list[TimedWord]:
     """Force-aligned words (song_map.json, song time) inside the timeline's audio window,
-    shifted to timeline time, with the lyric line they belong to."""
+    shifted to timeline time, with the lyric line they belong to. `within` (song time)
+    keeps only the words entirely inside that range."""
     path = _job_file(job_path, "song_map.json")
     if path is None:
         return []
@@ -183,6 +194,8 @@ def _words_from_song_map(job_path: Path, audio_start: float, audio_end: float) -
             try:
                 text, s, e = str(w["text"]), float(w["start"]), float(w["end"])
             except (KeyError, TypeError, ValueError):
+                continue
+            if within is not None and not (within[0] - 0.01 <= s and e <= within[1] + 0.01):
                 continue
             if e > audio_start and s < audio_end:
                 words.append(TimedWord(text, max(0.0, s - audio_start), min(audio_end, e) - audio_start, li))
@@ -232,10 +245,18 @@ def kinetic_words(timeline: Timeline, job_path: Path) -> list[TimedWord]:
     of truth; audio_analysis.json may be stale or unaligned)."""
     from_lines = _words_from_lines(timeline.lyrics)
     target = [_norm(w.text) for w in from_lines]
-    for precise in (
-        _words_from_song_map(job_path, timeline.audio.start, timeline.audio.end),
-        _words_from_analysis(job_path, timeline.audio.start, timeline.audio.end),
-    ):
+    candidates = [
+        lambda: _words_from_song_map(job_path, timeline.audio.start, timeline.audio.end),
+        lambda: _words_from_analysis(job_path, timeline.audio.start, timeline.audio.end),
+    ]
+    if timeline.lyrics:
+        # Lyrics on only part of the clip (hype_beat: the close-up phase): the words sung
+        # inside the lyric lines' own time range.
+        a = timeline.audio.start + min(ln.start for ln in timeline.lyrics)
+        b = timeline.audio.start + max(ln.end for ln in timeline.lyrics)
+        candidates.append(lambda: _words_from_song_map(job_path, timeline.audio.start, timeline.audio.end, (a, b)))
+    for get in candidates:
+        precise = get()
         if precise and [_norm(w.text) for w in precise] == target:
             return precise
     return from_lines
@@ -245,27 +266,40 @@ def _is_gold(preset: str) -> bool:
     return preset == "gold_center"
 
 
+def _is_red(preset: str) -> bool:
+    return preset == "red_impact"
+
+
+def _is_centered(preset: str) -> bool:
+    """Centred, uppercase phrase layout (gold_center, red_impact)."""
+    return _is_gold(preset) or _is_red(preset)
+
+
 def lyric_size(preset: str = "cyan_pop", style: TextStyle | None = None) -> int:
     if style and style.size:
         return style.size
+    if _is_red(preset):
+        return RED_SIZE
     return GOLD_SIZE if _is_gold(preset) else LYRIC_SIZE
 
 
 def lyric_font(preset: str = "cyan_pop", style: TextStyle | None = None) -> ImageFont.FreeTypeFont:
-    weight = GOLD_WEIGHT if _is_gold(preset) else LYRIC_WEIGHT
+    weight = RED_WEIGHT if _is_red(preset) else GOLD_WEIGHT if _is_gold(preset) else LYRIC_WEIGHT
     return _font(lyric_size(preset, style), weight, style.font_path if style else None)
 
 
 def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop",
                   style: TextStyle | None = None) -> list[Block]:
-    gold = _is_gold(preset)
+    gold = _is_centered(preset)  # gold_center and red_impact share the centred layout
     font = lyric_font(preset, style)
     size = lyric_size(preset, style)
     line_step = size * (1.2 if gold else LYRIC_LINE_HEIGHT)
-    max_chars = GOLD_MAX_CHARS_PER_LINE if gold else MAX_CHARS_PER_LINE
-    max_words = 4 if gold else MAX_WORDS_PER_LINE
+    max_chars = (RED_MAX_CHARS_PER_LINE if _is_red(preset) else GOLD_MAX_CHARS_PER_LINE) if gold else MAX_CHARS_PER_LINE
+    max_words = (3 if _is_red(preset) else 4) if gold else MAX_WORDS_PER_LINE
     x0 = (W - BLOCK_WIDTH) / 2
-    if gold:
+    if _is_red(preset):
+        words = [TimedWord(w.text.upper(), w.start, w.end, w.line) for w in words]
+    elif gold:
         words = [TimedWord(w.text.upper(), w.start, w.end) for w in words]
 
     # 1. Group words into blocks (new block on a pause or when it would exceed MAX_LINES).
@@ -422,7 +456,9 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
     base = style.rgb()
     sung = (*base, 255) if base else WHITE
     upcoming = (*base, UPCOMING[3]) if base else UPCOMING
-    colours = {"sung": sung, "active": GOLD if gold else CYAN, "upcoming": upcoming if gold else sung}
+    red = _is_red(preset)
+    colours = {"sung": sung, "active": RED if red else GOLD if gold else CYAN,
+               "upcoming": upcoming if gold else sung}
 
     pngs: dict[_State, Path] = {}
 
@@ -435,7 +471,8 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
                          for i, st in state.lyric_words if st == word_state]
                 if items:
                     _draw_with_shadow(canvas, items, fill=colours[word_state],
-                                      shadow_alpha=60 if word_state == "upcoming" else 110)
+                                      shadow_alpha=60 if word_state == "upcoming" else 110,
+                                      stroke=RED_STROKE if red else 0)
             if state.hook and hook:
                 _draw_with_shadow(canvas, _hook_items(hook.text, hook.y_pos), stroke=3, shadow_alpha=140)
             if badge:

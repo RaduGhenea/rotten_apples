@@ -22,7 +22,17 @@ class Strategy:
     template: str = "kinetic_lyric"  # schemas.TemplateName used for its timelines
     presets: tuple[str, ...] = ("cyan_pop",)  # text styles, alternated across its clips
     recipe: str = ""  # editing brief given to the planner (LLM)
+    # Segment kinds this type scores (services/engine.py): "span" = 7-15 s runs of lines,
+    # "anchor" = the 1-2 lines a short edit shows on screen.
+    segment_kinds: tuple[str, ...] = ("span",)
 
     def score(self, segment: Span) -> float:
         """0..1: how good this segment of the song is for this type of video."""
         raise NotImplementedError
+
+    def plan_clip(self, **ctx):
+        """Timeline hook. Return (Timeline, EnginePlan) to build this type's clips with its own
+        structure, or None (default) for the engine's beat-grid planner (services/engine.py).
+        `ctx` holds everything engine.plan_clip received (ranked segments, song, shots,
+        footage, quality, offset, avoid, ...). Raise ValueError when no clip can be made."""
+        return None

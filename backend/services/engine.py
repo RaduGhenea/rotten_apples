@@ -59,6 +59,57 @@ class Span:
     sections: list[str]
     features: dict = field(default_factory=dict)
     scores: dict[str, float] = field(default_factory=dict)  # strategy id -> score
+    # "span": a 7-15 s run of lines (kinetic lyrics); "anchor": the 1-2 lines a short edit
+    # puts on screen (hype_beat). A strategy scores the kinds in its `segment_kinds`.
+    kind: str = "span"
+
+
+# Chorus anchor: the 1-2 lines at the start of a segment that a short-form edit can put on
+# screen (hype_beat's close-up phase). HOLD = how long the last word stays before the cut.
+ANCHOR_MIN, ANCHOR_MAX = 2.2, 4.5
+ANCHOR_HOLD = 0.8  # = text_overlay.BLOCK_HOLD: the lyric block clears exactly at the anchor end
+ANCHOR_LINE_GAP = 0.8
+
+
+def is_chorus_line(line: SongLine) -> bool:
+    """[Chorus]/[Refren] header, or an unlabelled hook found by song_map.mark_repeats."""
+    return line.section == "chorus" or bool(getattr(line, "repeats", False))
+
+
+@dataclass
+class Anchor:
+    lines: list[SongLine]  # anchor lines; the last one may be cut at a word boundary
+    start: float  # first word starts (t_chorus_start)
+    end: float  # last word end + hold, at least ANCHOR_MIN after start (t_chorus_end)
+    words_end: float  # last shown word ends
+    chorus: float  # share of anchor lines that are chorus lines
+
+
+def chorus_anchor(lines: list[SongLine]) -> Anchor | None:
+    """1-2 lines from the first of `lines` lasting ANCHOR_MIN..ANCHOR_MAX (with the hold)."""
+    if not lines or not lines[0].words:
+        return None
+    first = lines[0]
+    budget = first.start + ANCHOR_MAX - ANCHOR_HOLD  # last word must end by then
+    chosen = [first]
+    if (len(lines) > 1 and lines[1].words and lines[1].start - first.end <= ANCHOR_LINE_GAP
+            and is_chorus_line(lines[1]) == is_chorus_line(first) and lines[1].end <= budget):
+        chosen.append(lines[1])
+    kept: list[SongLine] = []
+    for ln in chosen:
+        words = [w for w in ln.words if w.end <= budget]
+        if not words:
+            break
+        if len(words) < len(ln.words):  # cut at a word boundary
+            ln = replace(ln, text=" ".join(w.text for w in words), end=words[-1].end, words=words)
+        kept.append(ln)
+    if not kept:
+        return None
+    words_end = max(kept[-1].end, kept[-1].words[-1].end)  # the lyric line ends there
+    start = kept[0].words[0].start
+    end = max(words_end + ANCHOR_HOLD, start + ANCHOR_MIN)
+    chorus = sum(is_chorus_line(ln) for ln in kept) / len(kept)
+    return Anchor(kept, start, end, words_end, chorus)
 
 
 def candidate_segments(song: SongMap) -> list[Span]:
@@ -86,15 +137,49 @@ def candidate_segments(song: SongMap) -> list[Span]:
     return segments
 
 
+def anchor_segments(song: SongMap) -> list[Span]:
+    """One "anchor" segment per lyric line: the chorus anchor starting there (1-2 lines,
+    ANCHOR_MIN..ANCHOR_MAX). No minimum length, so a chorus followed by a pause counts too."""
+    lines = sorted(song.lines, key=lambda ln: ln.start)
+    out: list[Span] = []
+    for i in range(len(lines)):
+        anchor = chorus_anchor(lines[i:])
+        if anchor is None:
+            continue
+        group = anchor.lines
+        conf = sum(ln.confidence for ln in group) / len(group)
+        energy = song.energy_between(anchor.start, anchor.end)
+        features = {
+            "duration": round(anchor.end - anchor.start, 3),
+            "chorus_share": sum(ln.section == "chorus" for ln in group) / len(group),
+            "confidence": conf,
+            "energy": energy,
+            "starts_section": float(i == 0 or lines[i - 1].section != group[0].section),
+            "anchor_chorus": round(anchor.chorus, 3),
+            "anchor_energy": round(energy, 3),
+            "anchor_confidence": round(conf, 3),
+        }
+        out.append(Span(0, group, anchor.start, anchor.end, 0.0, sorted({ln.section for ln in group}), features,
+                        kind="anchor"))
+    return out
+
+
+def all_segments(song: SongMap) -> list[Span]:
+    """Every candidate segment of every kind (the scoring pass runs on these)."""
+    return candidate_segments(song) + anchor_segments(song)
+
+
 def score_segments(segments: list[Span], strategies) -> None:
-    """The shared scoring pass: every strategy scores every segment."""
+    """The shared scoring pass: every strategy scores every segment of the kinds it uses."""
     for seg in segments:
-        seg.scores = {st.id: round(float(st.score(seg)), 3) for st in strategies}
+        seg.scores = {st.id: round(float(st.score(seg)), 3) for st in strategies
+                      if seg.kind in getattr(st, "segment_kinds", ("span",))}
 
 
 def rank_segments(segments: list[Span], strategy_id: str, limit: int = MAX_SPANS) -> list[Span]:
     """A strategy's best segments: by its score, dropping ones that mostly overlap a better one."""
-    ranked = sorted((replace(s, score=s.scores[strategy_id]) for s in segments), key=lambda s: s.score, reverse=True)
+    ranked = sorted((replace(s, score=s.scores[strategy_id]) for s in segments if strategy_id in s.scores),
+                    key=lambda s: s.score, reverse=True)
     picked: list[Span] = []
     for sp in ranked:
         if all(min(sp.end, p.end) - max(sp.start, p.start) < 0.5 * (sp.end - sp.start) for p in picked):
@@ -434,6 +519,14 @@ def plan_clip(*, strategy, ranked: list[Span], song: SongMap, shots_result: Shot
               avoid: list[tuple[float, float]] | None = None, job_dir: str | None = None,
               name: str = "clip") -> tuple[Timeline, EnginePlan]:
     """Plan one clip for `strategy` from its ranked segments (rank_segments)."""
+    # Strategy-level timeline hook: a strategy with its own edit structure (e.g. hype_beat)
+    # plans the clip itself; None keeps the beat-grid planner below.
+    custom = strategy.plan_clip(
+        ranked=ranked, song=song, shots_result=shots_result, footage=footage, quality=quality, offset=offset,
+        video_dur=video_dur, job_id=job_id, audio_source=audio_source, user_prompt=user_prompt,
+        style_preset=style_preset, avoid=avoid or [], job_dir=job_dir, name=name)
+    if custom is not None:
+        return custom
     recipe = strategy.recipe
     # `avoid`: song ranges already used by other clips; skip spans overlapping them by >25%.
     spans = [sp for sp in ranked

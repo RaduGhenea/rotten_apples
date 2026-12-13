@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from schemas import VideoMeta
@@ -138,56 +139,62 @@ def create_proxies(source_path: str, job_dir: str, audio_path: str | None = None
 
     metadata = _probe_video(source)
 
-    _run_ffmpeg(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-vf",
-            "scale=-2:480",
-            "-r",
-            "15",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "28",
-            "-pix_fmt",
-            "yuv420p",
-            str(proxy_path),
-        ],
-        "proxy generation",
-    )
-
-    _run_ffmpeg(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(master_audio),
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "22050",
-            "-c:a",
-            "pcm_s16le",
-            str(wav_path),
-        ],
-        "audio extraction",
-    )
+    # The proxy (video) and audio.wav (audio) are independent reads of the source: both
+    # FFmpeg processes run at the same time.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [
+            pool.submit(
+                _run_ffmpeg,
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    "scale=-2:480",
+                    "-r",
+                    "15",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "28",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(proxy_path),
+                ],
+                "proxy generation"),
+            pool.submit(
+                _run_ffmpeg,
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(master_audio),
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "22050",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_path),
+                ],
+                "audio extraction"),
+        ]
+        for job in jobs:
+            job.result()
 
     return metadata
