@@ -261,7 +261,11 @@ video {
 ::-webkit-scrollbar-thumb { background: #262626; border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+.actions { display: flex; gap: 8px; }
+.actions[hidden] { display: none; }
+
 .export {
+  flex: 1;
   height: 40px;
   border: 0;
   border-radius: var(--radius);
@@ -273,4 +277,19 @@ video {
 }
 .export:hover { background: var(--field-hover); }
 .export:disabled { opacity: 0.35; cursor: default; }
-.export[hidden] { display: none; }
+
+/* pick clips for MP4 download */
+.pick {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  align-self: center;
+  border: 1px solid var(--faint);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.pick:hover { border-color: var(--muted); }
+.pick:checked { background: var(--text); border-color: var(--text); }

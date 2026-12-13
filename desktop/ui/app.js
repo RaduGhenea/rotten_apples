@@ -18,6 +18,8 @@ const highlightIn = $("highlight");
 const highlightColorIn = $("highlight-color");
 const applyBtn = $("apply");
 const exportBtn = $("export");
+const downloadBtn = $("download");
+const actions = $("actions");
 
 // The preset's own highlight colour, offered when the highlight is switched on.
 const PRESET_HIGHLIGHT = { cyan_pop: "#00e5ff", gold_center: "#ffd400", red_impact: "#ff2424" };
@@ -35,6 +37,7 @@ let busy = false;
 let job = null; // { job_id, types, clips }
 let activeType = null;
 let current = null; // selected clip
+const picked = new Set(); // clip ids ticked for MP4 download (across tabs)
 
 function refreshButton() {
   button.disabled = busy || !videoFile || !lyricsEl.value.trim();
@@ -150,6 +153,8 @@ function load(data) {
   job = data;
   activeType = data.types.length ? data.types[0].id : null;
   current = null;
+  picked.clear();
+  refreshDownload();
   renderTabs();
   renderClips();
 }
@@ -175,7 +180,18 @@ function renderClips() {
     const li = el("li", "clip");
     li.dataset.id = clip.clip_id;
     const head = el("div", "clip-head");
+    const pick = el("input", "pick");
+    pick.type = "checkbox";
+    pick.checked = picked.has(clip.clip_id);
+    pick.setAttribute("aria-label", "Select for download");
+    pick.addEventListener("click", (e) => e.stopPropagation());
+    pick.addEventListener("change", () => {
+      if (pick.checked) picked.add(clip.clip_id);
+      else picked.delete(clip.clip_id);
+      refreshDownload();
+    });
     head.append(
+      pick,
       el("span", "clip-index", String(i + 1).padStart(2, "0")),
       el("span", "clip-time", `${fmt(clip.start)} – ${fmt(clip.end)}`),
       el("span", "clip-len", `${Math.round(clip.duration)}s`),
@@ -194,7 +210,10 @@ function renderClips() {
   const keep = current && clips.find((c) => c.clip_id === current.clip_id);
   if (keep) select(keep, false);
   else if (clips.length) select(clips[0]);
-  else editor.hidden = true;
+  else {
+    editor.hidden = true;
+    actions.hidden = true;
+  }
 }
 
 function select(clip, play = true) {
@@ -228,7 +247,7 @@ function loadFonts() {
 
 async function fillEditor(clip) {
   editor.hidden = !clip.lyrics.length;
-  exportBtn.hidden = false;
+  actions.hidden = false;
   await loadFonts();
   fontSel.value = clip.text_style.font_family;
   sizeIn.value = clip.text_style.size;
@@ -291,6 +310,41 @@ exportBtn.addEventListener("click", async () => {
     showError(err.message || String(err));
   } finally {
     exportBtn.disabled = false;
+  }
+});
+
+// MP4 download: the ticked clips, or the selected clip when none is ticked. Desktop app:
+// a save dialog for one clip, a folder dialog for several. Browser: plain downloads.
+function downloadIds() {
+  return picked.size ? [...picked] : current ? [current.clip_id] : [];
+}
+
+function refreshDownload() {
+  downloadBtn.textContent = picked.size > 1 ? `MP4 (${picked.size})` : "MP4";
+}
+
+downloadBtn.addEventListener("click", async () => {
+  const ids = downloadIds();
+  if (!ids.length || !job) return;
+  downloadBtn.disabled = true;
+  showError("");
+  try {
+    if (window.pywebview?.api?.save_mp4s) {
+      await window.pywebview.api.save_mp4s(job.job_id, ids);
+    } else {
+      for (const id of ids) {
+        const clip = job.clips.find((c) => c.clip_id === id);
+        const a = el("a");
+        a.href = clip.video_url;
+        a.download = `${id}.mp4`;
+        a.click();
+        await sleep(300);
+      }
+    }
+  } catch (err) {
+    showError(err.message || String(err));
+  } finally {
+    downloadBtn.disabled = false;
   }
 });
 
