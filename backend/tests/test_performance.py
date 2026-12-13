@@ -186,4 +186,8 @@ def test_stage_timings_accumulate(tmp_path):
     timing.add(tmp_path, "audio", 2.0)
     stages = timing.load(tmp_path)
     assert stages["render"] >= 1.5 and stages["audio"] == 2.0
-    assert "total" in timing.format_table(stages)
+    assert "sum" in timing.format_table(stages)
+    timing.set_wall(tmp_path, 3.0)
+    timing.add(tmp_path, "audio", 1.0)  # later stages keep the recorded wall time
+    assert timing.wall(tmp_path) == 3.0 and timing.load(tmp_path)["audio"] == 3.0
+    assert "wall" in timing.format_table(timing.load(tmp_path), timing.wall(tmp_path))

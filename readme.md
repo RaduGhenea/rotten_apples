@@ -35,7 +35,10 @@ badge and metadata are enabled by default.
 
 - **MP4:** a vertical clip ready for review or social posting.
 - **FCPXML:** an editable timeline for Final Cut Pro and compatible NLE workflows, including
-  DaVinci Resolve and Premiere Pro.
+  DaVinci Resolve and Premiere Pro. In the desktop app, the FCPXML button under a clip saves it:
+  same cuts, 9:16 crops and punch-ins, the song on its own audio lane, the hype cut sound on a
+  second lane, and the lyrics as titles in the clip's font, size and colour. Media is linked by
+  absolute path, so open it on the computer that made it.
 - **Timeline JSON:** a portable edit recipe for custom tools and future integrations.
 - **Prompt re-editing:** ask for a change such as faster cuts or a different caption; the system
   updates the edit without repeating the video analysis.
@@ -110,17 +113,33 @@ backend/.venv/bin/python desktop/app.py <job_id>     # reopen a finished job's c
 ```
 
 Each video type has its own tab. The editor under the clips changes the selected clip's text
-font (any font installed on the computer), size and colour, and re-renders that clip.
+font (any font installed on the computer), size, colour and the active-word highlight (off by
+default: every word in the text colour; on: the word being sung in the highlight colour). A
+text change only redraws the text over the clip's `base_clean.mp4` (cut, cropped and graded,
+kept next to `output.mp4`), so it takes ~1.5-2 s instead of a full render.
 
 Video types:
 - **Kinetic Lyrics** (`strategies/kinetic_lyrics.py`): a 7-15 s part of the song, cut on the
   beat, lyrics appearing word by word; an LLM picks the part and the shots.
-- **Hype Beat** (`strategies/hype_beat.py`, built by `services/hype_engine.py`): ~7-9 s around
-  one chorus hook. 6-8 cuts of 0.2 s alternating wide / three-quarter shots of the artist, then a
-  close-up on the chorus (in sync when the live footage there is a close-up) with the words
-  appearing one by one (`red_impact` or `cyan_pop`), then a 3 s three-quarter hold, all over one
-  continuous slice of the song. Rule-based (no LLM). Choruses come from `[Chorus]`/`[Refren]`
-  headers or, in unlabelled lyrics, from repeated pairs of consecutive lines.
+- **Hype Beat** (`strategies/hype_beat.py`, built by `services/hype_engine.py`): ~7-15 s around
+  one chorus stanza. 6-8 cuts of 0.2 s alternating wide / three-quarter shots of the artist, each
+  cut (and the drop onto the close-up) hit with the sound effect from `sound_effects/`, then a
+  close-up for the whole chorus stanza (every consecutive line until a section change or a pause
+  over 1.5 s; lines are never cut) with the words appearing one by one (`red_impact` or
+  `cyan_pop`), then a 3 s three-quarter hold, all over one continuous slice of the song. The
+  close-up is the live footage when that moment is a clean close-up, else one or more close shots
+  chained on a line boundary, a beat or between two words (never inside a word). Rule-based (no
+  LLM). Choruses come from `[Chorus]`/`[Refren]` headers or, in unlabelled lyrics, from repeated
+  lines and pairs of consecutive lines; parenthetical ad-libs like "(skrr, skrr)" are ignored
+  when comparing lines.
+
+Close-up and three-quarter shots are cropped to 9:16 around the performer's face in the cut's
+own window (`services/face_center.py`: YuNet face detection on 3 frames, the largest face, never
+the gap between two people, median over the frames).
+
+The hype cut sound: the first audio file in `sound_effects/` (`.mp3`, `.wav`, `.m4a`, `.ogg`,
+or any file whose content is audio) or `HYPE_CUT_SFX=<path>`; without one, clips render without
+it. It is mixed at the song's full level (`amix ... normalize=0`) with a peak limiter at 0.95.
 
 Settings (`.env`): `VISION_PROVIDER=auto|qwen|gemini` picks what describes the shots (`auto`:
 local Qwen3-VL on Apple silicon when at least `QWEN_MIN_FREE_GB` of memory is free, otherwise
@@ -130,13 +149,18 @@ Gemini; Qwen falls back to Gemini, Gemini to the shot tags). `CLIPS_PER_TYPE` se
 of `strategies.base.Strategy` with a `score(segment)` and a `recipe` (see `kinetic_lyrics.py`).
 It is found automatically: every song segment gets a score from it in the shared scoring pass
 (`segments.json` in the job folder), and it gets its own clips and tab. `segment_kinds` picks
-which segments it scores (`span`: 7-15 s runs of lines; `anchor`: the 1-2 lines a short edit
+which segments it scores (`span`: 7-15 s runs of lines; `anchor`: the stanza (whole lines) a short edit
 shows), and overriding `plan_clip(**ctx)` builds its own timeline instead of the beat grid.
 
-Speed: every job writes per-stage wall-clock times (`ingest`, `audio`, `vision`, `song_map`,
-`footage_map`, `planner`, `render`) to `timings.json` and the log. MMS and Demucs run on CUDA,
-then Apple MPS, then CPU (falling back to the CPU on GPU errors). Clips render 2 at a time on
-machines with 24 GB+ RAM, 1 at a time otherwise.
+Speed: after a 0.2 s audio extraction the job runs two branches in parallel (audio: beats ->
+song map; video: proxy -> shots -> quality -> descriptions of the montage shots), joined where
+the footage under the chosen song parts is described. Every job writes per-stage times
+(`ingest`, `proxy`, `audio`, `vision`, `quality`, `song_map`, `footage_map`, `planner`,
+`render`) and the wall-clock total (`wall`; parallel stages overlap) to `timings.json` and the
+log. MMS and Demucs run on CUDA, then Apple MPS, then CPU (falling back to the CPU on GPU
+errors). Clips render 2 at a time on machines with 24 GB+ RAM, 1 at a time otherwise, with the
+hardware H.264 encoder when it works (`h264_videotoolbox` on macOS, `h264_nvenc` on NVIDIA;
+`VIDEO_ENCODER=auto|videotoolbox|nvenc|x264`), else libx264.
 
 Uses the system web engine via pywebview (WebKit on macOS, WebView2 on Windows, GTK/Qt on
 Linux, which needs `pywebview[gtk]` or `pywebview[qt]`). The UI is `desktop/ui/`; the backend
@@ -193,6 +217,7 @@ exports. Generated files are local runtime data, not source files to commit.
 | `GET` | `/api/jobs/{job_id}/result` | Get the primary edit, shot analysis, and variants |
 | `POST` | `/api/jobs/{job_id}/reedit` | Re-edit with `{"prompt":"..."}`; optional `variant_id` targets a variant |
 | `GET` | `/api/jobs/{job_id}/export/{mp4\|fcpxml\|json}` | Download an export; optional `variant_id` query parameter |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/export/{fcpxml\|json}` | A desktop clip as FCPXML v1.10 or the JSON bundle |
 | `GET` | `/api/health` | Check backend health and whether a Gemini key is configured |
 
 ### Tests
@@ -209,6 +234,8 @@ From the `backend/` directory, with the virtual environment active:
   for the engine's planner (`services/footage_map.py`)
 - OpenAI Whisper via `faster-whisper` (`base` by default, `WHISPER_MODEL`): lyric word timestamps;
   pasted lyrics are aligned to its timings (`services/lyrics_align.py`)
+- YuNet face detector (OpenCV Zoo `face_detection_yunet_2023mar.onnx`, via OpenCV's
+  `FaceDetectorYN`): centres the 9:16 crop on the performer's face (`services/face_center.py`)
 
 **Open-source libraries**
 - Backend: FastAPI, Uvicorn, Pydantic, python-multipart, python-dotenv, PySceneDetect,
@@ -237,6 +264,10 @@ disclosure under EU AI Act Art. 9.2.
   (`services/footage_map.py`).
 - **Whisper** via `faster-whisper` (`base` by default, `WHISPER_MODEL`): local word-level lyric
   timestamps for the selected audio window in the 5-variant pipeline.
+- **YuNet face detector** (OpenCV Zoo, `face_detection_yunet_2023mar.onnx`, MIT licence, via
+  OpenCV's `FaceDetectorYN`; downloaded once to `~/.cache/afterglow-models/`, `FACE_MODEL_PATH`):
+  locates the performer's face to centre the 9:16 crop of close-up and three-quarter shots and to
+  check Gemini's subject position (`services/face_center.py`, `services/gemini_ranker.py`).
 
 ### Open-source software
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from schemas import AudioAnalysis, ShotsResult, Timeline
-from services import av_sync, engine, footage_map, moment_picker, score_report, song_map, timing
+from services import av_sync, engine, face_center, footage_map, moment_picker, score_report, song_map, timing
 from services.director import VariantPlanSpec
 from services.engine import EnginePlan, Span
 from strategies import all_strategies, get as get_strategy
@@ -50,11 +50,30 @@ def _shots_worth_describing(ranked: dict[str, list[Span]], shots: ShotsResult, q
         tail = 3.0 if span.kind == "anchor" else engine.TAIL
         v0, v1 = span.start - engine.LEAD + offset, span.end + tail + offset
         ids |= {s.shot_id for s in shots.shots if s.end > v0 and s.start < v1}
+    return ids | montage_to_describe(shots, quality)
+
+
+def montage_to_describe(shots: ShotsResult, quality: dict) -> set[str]:
+    """The best clean shots (montage candidates): known as soon as the video is analysed, so
+    they can be described while the song is still being aligned (prefetch_footage)."""
     clean = [s for s in shots.shots if "unusable" not in s.tags
              and moment_picker.has_clean_window(s, quality.get(s.shot_id, []), engine.MIN_SLOT)]
     clean.sort(key=lambda s: s.composite_score, reverse=True)
-    ids |= {s.shot_id for s in clean[:MONTAGE_TO_DESCRIBE]}
-    return ids
+    return {s.shot_id for s in clean[:MONTAGE_TO_DESCRIBE]}
+
+
+def prefetch_footage(job_dir: Path, shots: ShotsResult, quality: dict) -> bool:
+    """Describe the montage candidates now (cached in footage_map.json); make_clips later only
+    describes the footage under the chosen song parts that isn't described yet. The same
+    shots get described either way, just earlier.
+
+    Only with Gemini (network-bound): a local Qwen next to Demucs + MMS on the same GPU and
+    memory measured 2-4x slower for all three (365 s vs 232 s for the whole job, with swap)."""
+    chain = footage_map.provider_chain()
+    if not chain or chain[0] != "gemini":
+        return False
+    footage_map.build_footage_map(str(job_dir), list(shots.shots), montage_to_describe(shots, quality))
+    return True
 
 
 def _tags_from_footage(shots: ShotsResult, footage: dict, job_dir: Path) -> ShotsResult:
@@ -123,16 +142,23 @@ def score_song(song, strategies: tuple[Strategy, ...], job_dir: Path) -> tuple[l
 def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: ShotsResult, lyrics_text: str,
                audio_source: str, has_master: bool, count: int, user_prompt: str = "",
                strategies: tuple[Strategy, ...] | None = None, ids: list[str] | None = None,
-               presets: list[str] | None = None) -> list[EngineClip]:
+               presets: list[str] | None = None, song=None, quality: dict | None = None) -> list[EngineClip]:
     """Up to `count` clips per strategy, each on a different part of the song (fewer if the
-    song has fewer usable segments). A strategy's presets alternate unless given."""
+    song has fewer usable segments). A strategy's presets alternate unless given.
+    `song` / `quality`: the song map and shot quality samples when the caller built them
+    already (clips_api builds them on two parallel branches)."""
     strategies = strategies or all_strategies()
-    with timing.stage(job_dir, "song_map"):
-        # The video is sampled for shot quality while the song is aligned (independent work).
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            quality_job = pool.submit(moment_picker.load_or_sample, str(job_dir), list(shots.shots))
-            song = song_map.build_song_map(str(job_dir / "audio.wav"), lyrics_text, audio.beats, str(job_dir))
-            quality = quality_job.result()
+    if song is None or quality is None:
+        with timing.stage(job_dir, "song_map"):
+            # The video is sampled for shot quality while the song is aligned (independent work).
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                quality_job = (pool.submit(moment_picker.load_or_sample, str(job_dir), list(shots.shots))
+                               if quality is None else None)
+                if song is None:
+                    song = song_map.build_song_map(str(job_dir / "audio.wav"), lyrics_text, audio.beats,
+                                                   str(job_dir))
+                if quality_job is not None:
+                    quality = quality_job.result()
     if not song.lines:
         raise ValueError("The lyrics could not be matched to the singing in this video.")
     segments, ranked = score_song(song, strategies, job_dir)
@@ -175,6 +201,9 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
         with ThreadPoolExecutor(max_workers=max(1, len(strategies))) as pool:
             per_strategy = list(pool.map(plan_strategy, strategies))
     clips = [c for group in per_strategy for c in group]
+    # 9:16 crops centred on the performer's face in each close / three-quarter cut's own window
+    for c in clips:
+        c.timeline = face_center.center_timeline(c.timeline, job_dir / "proxy.mp4", footage)
     used_by: dict[tuple[float, float], list[str]] = {}
     for c in clips:
         chosen = next((sp for sp in ranked[c.strategy] if sp.span_id == c.plan.span_id), None)

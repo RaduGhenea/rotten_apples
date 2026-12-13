@@ -12,11 +12,18 @@ renderer overlays that single image stream on the cut video.
 Kinetic lyric presets (Timeline.style_preset):
   - `cyan_pop` (default, from the reference clip): words appear one by one and build a
     justified block of up to 4 lines (first word flush left, last flush right), thin white
-    condensed sans in the upper-middle of the frame; the word being sung is electric cyan.
+    condensed sans in the upper-middle of the frame.
   - `gold_center`: the whole phrase is shown centred mid-frame in bold uppercase; upcoming
-    words are translucent, the word being sung is gold, sung words are white (karaoke).
+    words are translucent (karaoke).
   - `red_impact` (hype_beat): heavy uppercase words centred mid-frame with a black outline,
-    revealed one by one; the word being sung is red, sung words are white.
+    revealed one by one.
+
+Active-word highlight (TextStyle.highlight_enabled, off by default): off, the word being sung
+and the sung words are all the base colour (white unless the user picked one); on, the word
+being sung is `highlight_color` (the preset's own cyan / gold / red if that isn't a colour).
+
+Each word is drawn once per (text, font, colour, position) with its blurred drop shadow and
+reused by every state that shows it (_glyph), instead of re-blurring a full frame per state.
 """
 
 from __future__ import annotations
@@ -111,11 +118,20 @@ class TextStyle:
     font_path: str = ""
     size: int = 0
     color: str = ""  # "#rrggbb"
+    highlight_enabled: bool = False  # colour the word being sung
+    highlight_color: str = ""  # "#rrggbb"; empty = the preset's own highlight colour
 
     def rgb(self) -> tuple[int, int, int] | None:
-        if re.fullmatch(r"#[0-9a-fA-F]{6}", self.color or ""):
-            return tuple(int(self.color[i : i + 2], 16) for i in (1, 3, 5))
-        return None
+        return _hex(self.color)
+
+    def highlight_rgb(self) -> tuple[int, int, int] | None:
+        return _hex(self.highlight_color)
+
+
+def _hex(color: str) -> tuple[int, int, int] | None:
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
+        return tuple(int(color[i : i + 2], 16) for i in (1, 3, 5))
+    return None
 
 
 def load_style(job_path: Path) -> TextStyle:
@@ -124,7 +140,8 @@ def load_style(job_path: Path) -> TextStyle:
         return TextStyle()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return TextStyle(str(raw.get("font_path") or ""), int(raw.get("size") or 0), str(raw.get("color") or ""))
+        return TextStyle(str(raw.get("font_path") or ""), int(raw.get("size") or 0), str(raw.get("color") or ""),
+                         bool(raw.get("highlight_enabled", False)), str(raw.get("highlight_color") or ""))
     except (OSError, ValueError, TypeError):
         return TextStyle()
 
@@ -367,18 +384,52 @@ def layout_blocks(words: list[TimedWord], total: float, preset: str = "cyan_pop"
 # --- drawing --------------------------------------------------------------------
 
 
+_GLYPHS: dict[tuple, tuple[Image.Image, int, int]] = {}
+_GLYPHS_MAX = 4000
+
+
+def _glyph(text: str, font: ImageFont.FreeTypeFont, fx: float, fy: float, fill, shadow_alpha: int, blur: int,
+           stroke: int) -> tuple[Image.Image, int, int]:
+    """One word with its soft drop shadow as a small RGBA tile, cached; (tile, dx, dy) = where
+    the tile's corner goes relative to the word's integer position. fx / fy: the position's
+    fractional part (drawn as before, to the pixel)."""
+    key = (text, id(font), round(fx, 2), round(fy, 2), fill, shadow_alpha, blur, stroke)
+    hit = _GLYPHS.get(key)
+    if hit is not None:
+        return hit
+    pad = 5 * blur + stroke + 4  # Pillow's box-approximated Gaussian reaches past 3 sigma
+    l, t, r, b = font.getbbox(text, stroke_width=stroke)
+    # the word's origin stays at a positive position in the tile (Pillow truncates negative
+    # fractional coordinates differently from positive ones)
+    ox, oy = pad + max(0, -int(l) + 1), pad + max(0, -int(t) + 1)
+    w, h = ox + int(r) + pad + 4, oy + int(b) + pad + 4
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).text((ox + fx + 2, oy + fy + 3), text, font=font, fill=(0, 0, 0, shadow_alpha),
+                                stroke_width=stroke, stroke_fill=(0, 0, 0, shadow_alpha))
+    tile = shadow.filter(ImageFilter.GaussianBlur(blur))
+    ImageDraw.Draw(tile).text((ox + fx, oy + fy), text, font=font, fill=fill, stroke_width=stroke,
+                              stroke_fill=(0, 0, 0, 255))
+    if len(_GLYPHS) >= _GLYPHS_MAX:
+        _GLYPHS.clear()
+    _GLYPHS[key] = (tile, -ox, -oy)
+    return _GLYPHS[key]
+
+
 def _draw_with_shadow(canvas: Image.Image, items: list[tuple[float, float, str, ImageFont.FreeTypeFont]],
                       fill=(255, 255, 255, 255), shadow_alpha=110, blur=6, stroke=0) -> None:
     """Draw text items with a soft drop shadow (keeps thin text readable on bright frames)."""
-    shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
     for x, y, text, font in items:
-        sd.text((x + 2, y + 3), text, font=font, fill=(0, 0, 0, shadow_alpha), stroke_width=stroke,
-                stroke_fill=(0, 0, 0, shadow_alpha))
-    canvas.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(blur)))
-    d = ImageDraw.Draw(canvas)
-    for x, y, text, font in items:
-        d.text((x, y), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
+        ix, iy = int(x // 1), int(y // 1)
+        tile, dx, dy = _glyph(text, font, x - ix, y - iy, fill, shadow_alpha, blur, stroke)
+        _paste_clipped(canvas, tile, ix + dx, iy + dy)
+
+
+def _paste_clipped(canvas: Image.Image, tile: Image.Image, x: int, y: int) -> None:
+    """alpha_composite at (x, y); it needs a non-negative destination, so the part off the
+    canvas is cropped away first."""
+    sx, sy = max(0, -x), max(0, -y)
+    if sx < tile.width and sy < tile.height:
+        canvas.alpha_composite(tile.crop((sx, sy, tile.width, tile.height)), dest=(x + sx, y + sy))
 
 
 def _hook_items(text: str, y_pos: float) -> list[tuple[float, float, str, ImageFont.FreeTypeFont]]:
@@ -440,10 +491,24 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
         cuts |= set(hook_window)
     times = sorted(t for t in cuts if 0.0 <= t <= total)
 
+    base = style.rgb()
+    sung = (*base, 255) if base else WHITE
+    upcoming = (*base, UPCOMING[3]) if base else UPCOMING
+    red = _is_red(preset)
+    if style.highlight_enabled:
+        pick = style.highlight_rgb()
+        active = (*pick, 255) if pick else RED if red else GOLD if gold else CYAN
+    else:
+        active = sung  # default: no highlight, the sung word looks like the others
+    colours = {"sung": sung, "active": active, "upcoming": upcoming if gold else sung}
+
+    same_active = colours["active"] == colours["sung"]
+
     def word_style(pw: PlacedWord, t: float) -> str:
         if t < pw.word.start:
             return "upcoming"
-        return "active" if t < pw.word.end else "sung"
+        # no highlight: "active" draws like "sung", so it's the same state (one PNG less)
+        return "active" if t < pw.word.end and not same_active else "sung"
 
     def state_at(t: float) -> _State:
         return _State(
@@ -453,12 +518,6 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
             hook=bool(hook_window and hook_window[0] <= t < hook_window[1]),
         )
 
-    base = style.rgb()
-    sung = (*base, 255) if base else WHITE
-    upcoming = (*base, UPCOMING[3]) if base else UPCOMING
-    red = _is_red(preset)
-    colours = {"sung": sung, "active": RED if red else GOLD if gold else CYAN,
-               "upcoming": upcoming if gold else sung}
 
     pngs: dict[_State, Path] = {}
 
@@ -478,7 +537,7 @@ def build_overlay_stream(timeline: Timeline, job_path: Path, total: float) -> Pa
             if badge:
                 _draw_with_shadow(canvas, _badge_items(), fill=(255, 255, 255, 160), shadow_alpha=90, blur=3)
             path = out_dir / f"state_{len(pngs):03d}.png"
-            canvas.save(path)
+            canvas.save(path, compress_level=1)  # mostly transparent: fast and still small
             pngs[state] = path
         return pngs[state]
 

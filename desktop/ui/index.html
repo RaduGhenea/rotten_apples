@@ -34,9 +34,15 @@
         <div class="editor-row">
           <input type="number" id="size" min="24" max="240" step="2" aria-label="Size">
           <input type="color" id="color" aria-label="Color">
-          <button type="submit" id="apply">Apply</button>
+          <label class="toggle"><input type="checkbox" id="highlight"><span>Highlight</span></label>
+          <input type="color" id="highlight-color" aria-label="Highlight color" disabled>
         </div>
+        <button type="submit" id="apply">Apply</button>
       </form>
+      <div class="actions" id="actions" hidden>
+        <button class="export" id="export">FCPXML</button>
+        <button class="export" id="download">MP4</button>
+      </div>
     </section>
   </main>
   <script src="app.js"></script>

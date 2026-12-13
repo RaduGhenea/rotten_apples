@@ -166,6 +166,9 @@ class Timeline(BaseModel):
     overlay_hook: OverlayHook | None = None
     lyrics: list[LyricLine] = Field(default_factory=list)
     clips: list[Clip]
+    # Timeline seconds where the renderer layers the cut sound effect (hype_beat build-up cuts
+    # and the drop onto the close-up). Empty = no sound effects (every other template).
+    sfx_timestamps: list[float] = Field(default_factory=list)
 
 
 # --- API payloads (Dev 3 <-> Dev 5) -------------------------------------------

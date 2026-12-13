@@ -225,6 +225,7 @@ def build_contact_sheets(shots: list[RawShot], job_dir: str) -> list[dict]:
         sheet = Image.new("RGB", (sheet_w, sheet_h), (0, 0, 0))
         draw = ImageDraw.Draw(sheet)
         boxes: dict[str, tuple[int, int]] = {}
+        cols: dict[str, int] = {}
         label_to_shot_id: dict[str, str] = {}
         labels: list[str] = []
 
@@ -255,6 +256,7 @@ def build_contact_sheets(shots: list[RawShot], job_dir: str) -> list[dict]:
             labels.append(label)
             label_to_shot_id[label] = shot.shot_id
             boxes[shot.shot_id] = (x_off, content_w)
+            cols[shot.shot_id] = col
 
             # High-contrast top-left badge (#00, #01, ...)
             tb = draw.textbbox((0, 0), label, font=font)
@@ -278,6 +280,7 @@ def build_contact_sheets(shots: list[RawShot], job_dir: str) -> list[dict]:
                 "label_to_shot_id": label_to_shot_id,
                 "shot_ids": [s.shot_id for s in chunk],
                 "boxes": boxes,
+                "cols": cols,
                 "tile_w": TILE_W,
                 "tile_h": tile_h,
             }
@@ -381,10 +384,55 @@ def _resolve_shot_id(raw_id: str, sheet: dict) -> str | None:
     return None
 
 
+SHEET_GLOBAL_SHARE = 0.7  # share of a sheet's informative tiles inside their own column band
+SHEET_GLOBAL_MIN = 4
+CENTRED = 0.05  # |x - 0.5| below this says nothing about which coordinates were used
+
+
+def _in_band(x: float, col: int, interior: bool = False) -> bool:
+    """x inside column `col`'s share of the sheet width (`interior`: not on its edges, where
+    a tile-relative reading is just as likely)."""
+    m = 0.01 if interior else -1e-6
+    return col / GRID_COLS + m <= x <= (col + 1) / GRID_COLS - m
+
+
+def sheet_global_x(xs: dict[str, float], cols: dict[str, int]) -> bool:
+    """True when Gemini answered subject_x_center in SHEET coordinates instead of tile ones:
+    most informative tiles' x (not ~0.5) falls inside their own column's band
+    [col/4, (col+1)/4] (by chance only ~25 % would), with tiles from 2+ columns.
+    E.g. a centred face in column 3 comes back as 0.82."""
+    pts = [(xs[sid], cols[sid]) for sid in xs if sid in cols and abs(xs[sid] - 0.5) > CENTRED]
+    if len(pts) < SHEET_GLOBAL_MIN or len({c for _, c in pts}) < 2:
+        return False
+    return sum(_in_band(x, c) for x, c in pts) >= SHEET_GLOBAL_SHARE * len(pts)
+
+
+# A keyframe face this tall (share of the frame), with at most PERFORMER_FACES of them, is a
+# performer (not the crowd): its centre replaces the sheet's x.
+ARTIST_TAGS = {"artist_closeup", "artist_entry"}
+PERFORMER_FACE_H = 0.12
+PERFORMER_FACES = 2
+
+
+def keyframe_face_x(keyframe: Path) -> float | None:
+    """Centre of the performer's face on a shot's keyframe (services/face_center.py)."""
+    from services import face_center
+
+    img = cv2.imread(str(keyframe))
+    if img is None:
+        return None
+    big = [f for f in face_center.faces(img) if f[1] >= (PERFORMER_FACE_H * img.shape[0]) ** 2 * 0.6]
+    if not big or len(big) > PERFORMER_FACES:
+        return None
+    return face_center.pick_primary(big, None)
+
+
 def _parse_items(items: list, sheet: dict) -> dict[str, dict]:
-    """Validate/clamp Gemini output and map tile-relative x back to frame-relative x."""
+    """Validate/clamp Gemini output and map tile-relative x back to frame-relative x
+    (sheet-global answers are detected and converted back to tile-relative first)."""
     tile_w = sheet.get("tile_w", TILE_W)
     parsed: dict[str, dict] = {}
+    raw_x: dict[str, float] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -399,16 +447,19 @@ def _parse_items(items: list, sheet: dict) -> dict[str, dict]:
         except (TypeError, ValueError):
             energy = 5.0
         try:
-            x_tile = _clip01(float(item.get("subject_x_center", 0.5)))
+            raw_x[sid] = _clip01(float(item.get("subject_x_center", 0.5)))
         except (TypeError, ValueError):
-            x_tile = 0.5
+            raw_x[sid] = 0.5
+        parsed[sid] = {"tags": tags, "visual_energy": round(energy, 2)}
+    cols = sheet.get("cols") or {}
+    is_global = sheet_global_x(raw_x, cols)
+    if is_global:
+        log.warning("Gemini returned sheet-wide x on %s; converting to tile x", sheet.get("sheet_path"))
+    for sid, x_tile in raw_x.items():
+        if is_global and abs(x_tile - 0.5) > CENTRED and _in_band(x_tile, cols[sid], interior=True):
+            x_tile = _clip01(x_tile * GRID_COLS - cols[sid])
         x_off, content_w = sheet["boxes"].get(sid, (0, tile_w))
-        x_frame = _clip01((x_tile * tile_w - x_off) / max(1, content_w))
-        parsed[sid] = {
-            "tags": tags,
-            "visual_energy": round(energy, 2),
-            "subject_x_center": round(x_frame, 3),
-        }
+        parsed[sid]["subject_x_center"] = round(_clip01((x_tile * tile_w - x_off) / max(1, content_w)), 3)
     return parsed
 
 
@@ -471,6 +522,16 @@ def rank_shots(shots: list[RawShot], job_dir: str, user_focus: str = "", use_gem
             tagged = tag_with_gemini(sheets, user_focus)
         except Exception:
             log.exception("Contact-sheet/Gemini stage failed; using fallback ranking for all shots")
+
+    # Never trust the sheet's x on artist shots whose keyframe shows the performer's face.
+    by_id = {s.shot_id: s for s in shots}
+    for sid, g in tagged.items():
+        raw = by_id.get(sid)
+        if raw is None or not set(g["tags"]) & ARTIST_TAGS:
+            continue
+        fx = keyframe_face_x(_abs_keyframe(raw, job_dir))
+        if fx is not None:
+            g["subject_x_center"] = round(fx, 3)
 
     ranked: list[Shot] = []
     for raw in shots:

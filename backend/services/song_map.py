@@ -126,6 +126,19 @@ class SheetLine:
     section: str
     words: list[str]
     repeats: bool = False
+    # Line without its parenthetical ad-libs, normalised: "orient (skrr, skrr)" and "orient"
+    # are the same chorus line (the ad-lib words stay in `words` / `text`, sung or not).
+    key: str = ""
+
+
+_ADLIB_RE = re.compile(r"\([^)]*\)?")
+
+
+def line_key(raw: str) -> str:
+    """Normalised line without parenthetical ad-libs ("(skrr, skrr)", "(uh)", "(yeah)"); a line
+    made only of ad-libs keeps them (it is its own thing, e.g. a "(yeah)" interjection)."""
+    key = _norm_line(_ADLIB_RE.sub(" ", raw))
+    return key or _norm_line(raw)
 
 
 def _section_of(header: str) -> str:
@@ -154,14 +167,14 @@ def parse_sheet(lyrics_text: str) -> list[SheetLine]:
         words = [w.strip(".,;:!?\"'()«»„“”…") for w in text.split()]
         words = [w for w in words if romanize(w)]
         if words:
-            lines.append(SheetLine(len(lines), " ".join(words), section, words))
+            lines.append(SheetLine(len(lines), " ".join(words), section, words, key=line_key(text)))
     mark_repeats(lines)
     if all(ln.section == "unknown" for ln in lines):
         counts: dict[str, int] = {}
         for ln in lines:
-            counts[_norm_line(ln.text)] = counts.get(_norm_line(ln.text), 0) + 1
+            counts[ln.key] = counts.get(ln.key, 0) + 1
         for ln in lines:
-            ln.section = "chorus" if counts[_norm_line(ln.text)] > 1 else "verse"
+            ln.section = "chorus" if counts[ln.key] > 1 else "verse"
     return lines
 
 
@@ -171,12 +184,13 @@ REPEAT_LINE_MIN = 3  # a single line sung this many times or more is a hook
 def mark_repeats(lines: list[SheetLine]) -> None:
     """Chorus hooks in lines without a section header (section "unknown").
 
-    Lines are compared normalised (lowercase, no diacritics or punctuation). Line i is a hook
+    Lines are compared normalised (lowercase, no diacritics or punctuation) and without
+    parenthetical ad-libs, so "orient (skrr, skrr)" repeats "orient". Line i is a hook
     when the consecutive pair (line i, line i+1) occurs again elsewhere in the sheet (a
     repeated 2-line block: the second line is a hook too), or when the line on its own
     occurs REPEAT_LINE_MIN+ times. Lines under an explicit header (verse, pre-chorus, ...)
     keep their header's meaning and are never flagged."""
-    norm = [_norm_line(ln.text) for ln in lines]
+    norm = [ln.key or _norm_line(ln.text) for ln in lines]
     pairs: dict[tuple[str, str], list[int]] = {}
     for i in range(len(norm) - 1):
         pairs.setdefault((norm[i], norm[i + 1]), []).append(i)
@@ -627,11 +641,13 @@ def build_song_map(wav_path: str, lyrics_text: str, beats: list[float], job_dir:
     if cache and cache.is_file():
         try:
             song = SongMap.from_json(cache.read_text(encoding="utf-8"))
-            # maps cached before the repeat heuristic existed: flag the hooks from the sheet
+            # the sections / hooks come from the sheet, so maps cached by an older heuristic
+            # (e.g. before ad-libs were ignored) get the current ones
             sheet = {ln.index: ln for ln in parse_sheet(lyrics_text)}
             for line in song.lines:
                 if line.index in sheet and sheet[line.index].text == line.text:
                     line.repeats = sheet[line.index].repeats
+                    line.section = sheet[line.index].section
             return song
         except (ValueError, TypeError, KeyError):
             pass

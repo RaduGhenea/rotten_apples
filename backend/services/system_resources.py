@@ -92,3 +92,34 @@ def is_device_failure(exc: BaseException) -> bool:
     """An error worth retrying on the CPU (GPU out of memory, missing CUDA/MPS libraries or ops)."""
     text = f"{type(exc).__name__}: {exc}".lower()
     return any(k in text for k in ("out of memory", "cuda", "cudnn", "cublas", "mps", "nvrtc", "hip", "device"))
+
+
+# --- H.264 encoder ------------------------------------------------------------------
+
+# Hardware H.264 encoder per platform, tried in this order; libx264 is the fallback.
+_HW_ENCODERS = {"darwin": ("h264_videotoolbox",), "linux": ("h264_nvenc",), "win32": ("h264_nvenc",)}
+_ENCODER: str | None = None
+
+
+def _encoder_works(name: str) -> bool:
+    """A real 16-frame 1080x1920 test encode (the encoder can be listed but have no device)."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+           "testsrc2=size=1080x1920:rate=30:duration=0.5", "-c:v", name, "-f", "null", "-"]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def video_encoder() -> str:
+    """H.264 encoder for the final 1080x1920 clips: VIDEO_ENCODER (auto | videotoolbox | nvenc
+    | x264) or, on auto, the platform's hardware encoder when a test encode works, else
+    libx264. Detected once per process."""
+    global _ENCODER
+    if _ENCODER is None:
+        want = os.getenv("VIDEO_ENCODER", "auto").strip().lower()
+        names = {"videotoolbox": ("h264_videotoolbox",), "nvenc": ("h264_nvenc",), "x264": ()}.get(
+            want, _HW_ENCODERS.get(sys.platform, ()))
+        _ENCODER = next((n for n in names if _encoder_works(n)), "libx264")
+        log.info("Video encoder: %s", _ENCODER)
+    return _ENCODER

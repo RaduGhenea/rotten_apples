@@ -18,9 +18,10 @@ def client(monkeypatch):
     # Mock heavy media stages so API contract tests run fast without committing video files.
     monkeypatch.setattr(
         ingest,
-        "create_proxies",
+        "make_proxy",
         lambda *_a, **_k: VideoMeta(width=1920, height=1080, fps=30.0, duration=120.0),
     )
+    monkeypatch.setattr(ingest, "extract_audio", lambda *_a, **_k: None)
     monkeypatch.setattr(audio_analyzer, "analyze_audio", lambda *_a, **_k: fixtures.load_audio_analysis())
     monkeypatch.setattr(
         visual_segmenter,

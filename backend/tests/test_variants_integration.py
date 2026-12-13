@@ -96,14 +96,19 @@ def test_kinetic_instrumental_fallback_and_overlay_presets(monkeypatch, tmp_path
     assert k1.timeline.lyrics and k2.timeline.lyrics
     assert k1.warning and "beat-synced kinetic phrases" in k1.warning
 
-    # Text is drawn as PNG overlays (services/text_overlay.py): the sung word is electric cyan in
-    # the cyan_pop variant and gold in the gold_center variant.
+    # Text is drawn as PNG overlays (services/text_overlay.py). The word being sung is only
+    # coloured when the highlight is on: then electric cyan in the cyan_pop variant and gold in
+    # the gold_center variant (their own colours); off (the default) every word is white.
+    import json
+
     from PIL import Image
 
     from services import text_overlay
 
-    def accent_pixels(spec, out_dir: Path, colour) -> int:
+    def accent_pixels(spec, out_dir: Path, colour, highlight: bool = True) -> int:
         out_dir.mkdir()
+        if highlight:
+            (out_dir / "text_style.json").write_text(json.dumps({"highlight_enabled": True}))
         total = spec.timeline.clips[-1].timeline_end
         assert text_overlay.build_overlay_stream(spec.timeline, out_dir, total) is not None
         count = 0
@@ -115,6 +120,8 @@ def test_kinetic_instrumental_fallback_and_overlay_presets(monkeypatch, tmp_path
     assert accent_pixels(k1, tmp_path / "k1", text_overlay.CYAN) > 0
     assert accent_pixels(k2, tmp_path / "k2", text_overlay.GOLD) > 0
     assert accent_pixels(k1, tmp_path / "k1b", text_overlay.GOLD) == 0
+    assert accent_pixels(k1, tmp_path / "k1_off", text_overlay.CYAN, highlight=False) == 0
+    assert accent_pixels(k2, tmp_path / "k2_off", text_overlay.GOLD, highlight=False) == 0
 
 
 def test_whisper_missing_import_graceful_fallback(monkeypatch, tmp_path: Path):
@@ -153,9 +160,10 @@ def test_api_five_variants_and_failure_reporting(monkeypatch):
 
     monkeypatch.setattr(
         ingest,
-        "create_proxies",
+        "make_proxy",
         lambda *_a, **_k: VideoMeta(width=1920, height=1080, fps=30.0, duration=120.0),
     )
+    monkeypatch.setattr(ingest, "extract_audio", lambda *_a, **_k: None)
     monkeypatch.setattr(audio_analyzer, "analyze_audio", lambda *_a, **_k: fixtures.load_audio_analysis())
     monkeypatch.setattr(
         visual_segmenter,

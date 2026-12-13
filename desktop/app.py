@@ -12,6 +12,7 @@ Optional: pass a job id (desktop/app.py <job_id>) to reopen the clips of a finis
 from __future__ import annotations
 
 import logging
+import re
 import socket
 import sys
 import threading
@@ -28,6 +29,7 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 import main  # noqa: E402  (the backend app)
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")  # clip / job ids from the UI: no path parts
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 # Print the scoring pass table (every song segment and its score per video type) after each run.
@@ -51,6 +53,58 @@ def _start_backend(port: int) -> None:
         raise RuntimeError("Backend did not start")
 
 
+class Api:
+    """Called from the UI (window.pywebview.api): native dialogs."""
+
+    def save_export(self, job_id: str, clip_id: str, fmt: str = "fcpxml") -> str:
+        """Write the clip's FCPXML / JSON and save a copy where the user picks.
+        Returns the saved path, or "" when the dialog was cancelled."""
+        import shutil
+
+        import clips_api
+
+        src = clips_api.export_clip(job_id, clip_id, fmt)
+        window = webview.windows[0]
+        picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=f"{clip_id}.{fmt}")
+        if not picked:
+            return ""
+        dest = Path(picked if isinstance(picked, str) else picked[0])
+        shutil.copyfile(src, dest)  # media is referenced by absolute path: the copy works anywhere here
+        return str(dest)
+
+
+    def save_mp4s(self, job_id: str, clip_ids: list[str]) -> list[str]:
+        """Save the clips' rendered MP4s: a save dialog for one clip, a folder dialog for
+        several (saved as <clip_id>.mp4). Returns the saved paths ([] when cancelled)."""
+        import shutil
+
+        import config
+
+        if not _SAFE_ID.fullmatch(job_id):
+            raise ValueError("Unknown job")
+        clips = config.job_dir(job_id) / "clips"
+        sources = [(cid, clips / cid / "output.mp4") for cid in clip_ids if _SAFE_ID.fullmatch(cid)]
+        sources = [(cid, src) for cid, src in sources if src.is_file()]
+        if not sources:
+            raise ValueError("No rendered clip to save")
+        window = webview.windows[0]
+        if len(sources) == 1:
+            cid, src = sources[0]
+            picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=f"{cid}.mp4")
+            if not picked:
+                return []
+            targets = [(src, Path(picked if isinstance(picked, str) else picked[0]))]
+        else:
+            picked = window.create_file_dialog(webview.FileDialog.FOLDER)
+            if not picked:
+                return []
+            folder = Path(picked if isinstance(picked, str) else picked[0])
+            targets = [(src, folder / f"{cid}.mp4") for cid, src in sources]
+        for src, dest in targets:
+            shutil.copyfile(src, dest)
+        return [str(dest) for _, dest in targets]
+
+
 def run() -> None:
     port = _free_port()
     _start_backend(port)
@@ -62,6 +116,7 @@ def run() -> None:
         height=880,
         min_size=(1000, 620),
         background_color="#0b0b0b",
+        js_api=Api(),
     )
     webview.start()
 
