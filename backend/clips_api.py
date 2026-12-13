@@ -5,6 +5,9 @@
     GET  /api/jobs/{id}/clips                the finished clips, grouped by video type
     POST /api/jobs/{id}/clips/{clip}/style   change a clip's text font/size/colour/highlight (re-renders
                                              only the text over the clip's base_clean.mp4)
+    GET  /api/jobs/{id}/clips/{clip}/export/{fcpxml|json}
+                                             the clip as an editable timeline (FCPXML v1.10 for
+                                             Final Cut / Resolve / Premiere, or the JSON bundle)
     GET  /api/fonts                          font families installed on this computer
 
 Pipeline (two branches in parallel after a ~0.2 s audio extraction):
@@ -32,11 +35,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import config
 from schemas import JobStatus
-from services import (audio_analyzer, gemini_ranker, ingest, moment_picker, renderer, song_map, system_fonts,
+from services import (audio_analyzer, exporters, gemini_ranker, ingest, moment_picker, renderer, song_map, system_fonts,
                       system_resources, text_overlay, timing, visual_segmenter)
 
 log = logging.getLogger("clipper.clips")
@@ -271,3 +275,28 @@ def set_clip_style(job_id: str, clip_id: str, body: TextStyleOut) -> ClipOut:
         clip.version += 1
         _write(path, data.model_dump_json(indent=2))
         return clip
+
+
+def export_clip(job_id: str, clip_id: str, fmt: str) -> Path:
+    """Write the clip's export.fcpxml / export.json (from its current timeline and text style)
+    into its folder and return the path."""
+    if fmt not in ("fcpxml", "json") or not _ID_RE.fullmatch(clip_id):
+        raise HTTPException(404, "Unknown export")
+    _, data = _load_clips(job_id)
+    if not any(c.clip_id == clip_id for c in data.clips):
+        raise HTTPException(404, "Unknown clip")
+    c_dir = config.job_dir(job_id) / "clips" / clip_id
+    from schemas import Timeline
+
+    timeline = Timeline.model_validate_json((c_dir / "timeline.json").read_text(encoding="utf-8"))
+    with _RENDER_LOCKS.setdefault(job_id, threading.Lock()):
+        if fmt == "fcpxml":
+            return Path(exporters.export_fcpxml(timeline, str(c_dir)))
+        return Path(exporters.export_json_bundle(timeline, str(c_dir)))
+
+
+@router.get("/api/jobs/{job_id}/clips/{clip_id}/export/{fmt}")
+def get_clip_export(job_id: str, clip_id: str, fmt: str) -> FileResponse:
+    path = export_clip(job_id, clip_id, fmt)
+    media = "application/xml" if fmt == "fcpxml" else "application/json"
+    return FileResponse(path, media_type=media, filename=f"{clip_id}.{fmt}")

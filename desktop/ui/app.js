@@ -17,6 +17,7 @@ const colorIn = $("color");
 const highlightIn = $("highlight");
 const highlightColorIn = $("highlight-color");
 const applyBtn = $("apply");
+const exportBtn = $("export");
 
 // The preset's own highlight colour, offered when the highlight is switched on.
 const PRESET_HIGHLIGHT = { cyan_pop: "#00e5ff", gold_center: "#ffd400", red_impact: "#ff2424" };
@@ -227,6 +228,7 @@ function loadFonts() {
 
 async function fillEditor(clip) {
   editor.hidden = !clip.lyrics.length;
+  exportBtn.hidden = false;
   await loadFonts();
   fontSel.value = clip.text_style.font_family;
   sizeIn.value = clip.text_style.size;
@@ -270,6 +272,25 @@ editor.addEventListener("submit", async (e) => {
     showError(err.message);
   } finally {
     applyBtn.disabled = false;
+  }
+});
+
+// FCPXML for Final Cut / DaVinci Resolve / Premiere: native save dialog in the desktop app,
+// a plain download in a browser.
+exportBtn.addEventListener("click", async () => {
+  if (!current || !job) return;
+  exportBtn.disabled = true;
+  showError("");
+  try {
+    if (window.pywebview?.api?.save_export) {
+      await window.pywebview.api.save_export(job.job_id, current.clip_id, "fcpxml");
+    } else {
+      location.href = `/api/jobs/${job.job_id}/clips/${current.clip_id}/export/fcpxml`;
+    }
+  } catch (err) {
+    showError(err.message || String(err));
+  } finally {
+    exportBtn.disabled = false;
   }
 });
 

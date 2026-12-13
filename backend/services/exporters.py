@@ -6,9 +6,13 @@ Produces human-NLE fallback exports from a canonical Timeline:
       * 1080x1920 vertical sequence; each source gets its own <format> (real size + fps)
       * frame-aligned <asset-clip> cuts with an <adjust-transform> that reproduces the
         renderer's 9:16 crop on clip.crop_x (instead of letterboxing the 16:9 source)
+      * hype_beat punch-ins (clip ids ending "_punch118") scale the same 1.18x
       * camera audio on the video clips is muted (-96dB); the master audio slice sits on
         lane -1 (audio only), so nothing plays twice
-      * <title> nodes for the POV hook, lyrics and the AI-Assisted Edit disclosure
+      * the hype_beat cut sound (Timeline.sfx_timestamps) on lane -2, one clip per hit, from a
+        copy with a real audio extension next to the export (editors go by the extension)
+      * <title> nodes for the POV hook, lyrics (in the clip's text style: font, size,
+        colour from text_style.json) and the AI-Assisted Edit disclosure
   - export_json_bundle: canonical EDL bundle ({job_dir}/export.json) with schema
     version and EU AI Act disclosure metadata for custom/web/CapCut adapters.
 
@@ -30,6 +34,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from schemas import SCHEMA_VERSION, Timeline
+from services.renderer import find_cut_sfx, punch_in_zoom
 
 log = logging.getLogger("clipper.exporters")
 
@@ -80,6 +85,8 @@ class MediaInfo:
     width: int
     height: int
     frame: Fraction  # frame duration in seconds, e.g. 1/25
+    channels: int = 2
+    sample_rate: int = 48000
 
 
 def _parse_rate(rate: str | None) -> Fraction | None:
@@ -111,7 +118,7 @@ def _probe_media(path: Path) -> MediaInfo:
 
     cmd = [
         "ffprobe", "-v", "error",
-        "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate",
+        "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,duration,channels,sample_rate",
         "-of", "json", str(path),
     ]
     try:
@@ -125,9 +132,17 @@ def _probe_media(path: Path) -> MediaInfo:
 
     streams = data.get("streams", [])
     info.duration = float(data.get("format", {}).get("duration") or 0.0)
-    info.has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio:
+        info.has_audio = True
+        info.channels = int(audio.get("channels") or 2)
+        info.sample_rate = int(audio.get("sample_rate") or 48000)
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     if video:
+        # An NLE links an asset only if its declared length fits the media: use the video
+        # stream's own length (the container's is often longer, padded to the audio).
+        if float(video.get("duration") or 0) > 0:
+            info.duration = float(video["duration"])
         info.has_video = True
         info.width = int(video.get("width") or DEFAULT_SRC_WIDTH)
         info.height = int(video.get("height") or DEFAULT_SRC_HEIGHT)
@@ -145,7 +160,7 @@ def _resolve_asset_path(job_path: Path, filename: str) -> Path:
     in_job = (job_path / filename).resolve()
     if in_job.is_file():
         return in_job
-    if job_path.parent.name == "variants":
+    if job_path.parent.name in ("variants", "clips"):
         in_root = (job_path.parent.parent / filename).resolve()
         if in_root.is_file():
             return in_root
@@ -155,8 +170,9 @@ def _resolve_asset_path(job_path: Path, filename: str) -> Path:
 # --- crop -> transform ------------------------------------------------------------
 
 
-def _crop_transform(src_w: int, src_h: int, crop_x: float) -> tuple[float, float]:
-    """Return (scale, position_x) reproducing the renderer's 9:16 crop in an NLE.
+def _crop_transform(src_w: int, src_h: int, crop_x: float, zoom: float = 1.0) -> tuple[float, float]:
+    """Return (scale, position_x) reproducing the renderer's 9:16 crop in an NLE (`zoom`: the
+    renderer's punch-in, applied before the crop).
 
     The NLE conforms the source into the sequence with "fit" (set explicitly via
     <adjust-conform type="fit"/>). We then scale up from fit to fill and slide
@@ -166,7 +182,7 @@ def _crop_transform(src_w: int, src_h: int, crop_x: float) -> tuple[float, float
     FCPXML position units: 100 units == sequence frame height, origin at centre.
     """
     fit = min(SEQ_WIDTH / src_w, SEQ_HEIGHT / src_h)
-    fill = max(SEQ_WIDTH / src_w, SEQ_HEIGHT / src_h)
+    fill = max(SEQ_WIDTH / src_w, SEQ_HEIGHT / src_h) * zoom
     scale = fill / fit
 
     displayed_w = src_w * fill  # source width in sequence pixels after fill
@@ -191,6 +207,8 @@ def _add_title_node(
     text: str,
     style_id: str,
     font_size: int = 64,
+    font: str = "Helvetica",
+    color: str = "1 1 1 1",
 ) -> None:
     """Attach an FCPXML <title> node to a spine clip."""
     title_el = ET.SubElement(
@@ -213,15 +231,57 @@ def _add_title_node(
         style_def,
         "text-style",
         {
-            "font": "Helvetica",
+            "font": font,
             "fontSize": str(font_size),
             "fontFace": "Bold",
-            "fontColor": "1 1 1 1",
+            "fontColor": color,
             "strokeColor": "0 0 0 1",
             "strokeWidth": "3",
             "alignment": "center",
         },
     )
+
+
+def _lyric_style(job_path: Path) -> tuple[str, int, str]:
+    """(font family, size, "r g b a") for the lyric titles from the clip's text_style.json
+    (the desktop editor's choice); Helvetica 70 white without one."""
+    font, size, color = "Helvetica", 70, "1 1 1 1"
+    try:
+        raw = json.loads((job_path / "text_style.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return font, size, color
+    if raw.get("font_path"):
+        try:
+            from PIL import ImageFont
+
+            font = ImageFont.truetype(raw["font_path"], 12).getname()[0] or font
+        except (OSError, ImportError):
+            pass
+    if raw.get("size"):
+        size = max(24, min(240, int(raw["size"]) * 70 // 104))  # renderer px -> title points
+    c = str(raw.get("color") or "")
+    if len(c) == 7 and c.startswith("#"):
+        try:
+            color = " ".join(f"{int(c[i:i + 2], 16) / 255:.3f}" for i in (1, 3, 5)) + " 1"
+        except ValueError:
+            pass
+    return font, size, color
+
+
+_SFX_EXT = {"mp3": ".mp3", "ogg": ".ogg", "flac": ".flac", "wav": ".wav", "mov": ".m4a"}
+
+
+def _sfx_asset(job_path: Path) -> str | None:
+    """The cut sound as a file with a real audio extension next to the export."""
+    found = find_cut_sfx()
+    if found is None:
+        return None
+    path, fmt = found
+    ext = _SFX_EXT.get(fmt or "", path.suffix.lower())
+    target = job_path / f"cut_sfx{ext}"
+    if not target.is_file() or target.stat().st_size != path.stat().st_size:
+        target.write_bytes(path.read_bytes())
+    return target.name
 
 
 # --- FCPXML export -------------------------------------------------------------------
@@ -301,7 +361,11 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
         if not info.exists:
             log.warning("Asset %s not found; using default format guesses.", abs_path)
             info.has_video, info.has_audio = expect_video, expect_audio
-        duration = _snap(max(info.duration, max_needed, 1.0), info.frame if info.has_video else SEQ_FRAME)
+        frame = info.frame if info.has_video else SEQ_FRAME
+        if info.duration > 0:  # the media's real length, whole frames only (never past its end)
+            duration = int(Fraction(info.duration).limit_denominator(1_000_000) / frame) * frame
+        else:
+            duration = _snap(max(max_needed, 1.0), frame)
         fmt_id = format_for(info) if info.has_video else None
 
         rid = next_rid()
@@ -316,7 +380,8 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
         if fmt_id:
             attrs["format"] = fmt_id
         if info.has_audio:
-            attrs.update({"audioSources": "1", "audioChannels": "2", "audioRate": "48000"})
+            attrs.update({"audioSources": "1", "audioChannels": str(info.channels),
+                          "audioRate": str(info.sample_rate)})
         asset_el = ET.SubElement(resources, "asset", attrs)
         ET.SubElement(asset_el, "media-rep", {"kind": "original-media", "src": abs_path.as_uri()})
 
@@ -328,6 +393,9 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
     audio_rid, audio_info, _ = register_asset(
         timeline.audio.source_file, expect_video=False, expect_audio=True
     )
+    sfx_name = _sfx_asset(job_path) if timeline.sfx_timestamps else None
+    sfx_rid, sfx_info = (register_asset(sfx_name, expect_video=False, expect_audio=True)[:2]
+                         if sfx_name else (None, None))
 
     hook = timeline.overlay_hook if timeline.overlay_hook and timeline.overlay_hook.text.strip() else None
     lyrics = [ln for ln in timeline.lyrics if ln.text.strip() and ln.end > ln.start]
@@ -381,7 +449,7 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
         note_el = ET.SubElement(clip_el, "note")
         note_el.text = f"tags={','.join(clip.tags) or '-'} crop_x={clip.crop_x:.2f}"
 
-        scale, pos_x = _crop_transform(info.width, info.height, clip.crop_x)
+        scale, pos_x = _crop_transform(info.width, info.height, clip.crop_x, punch_in_zoom(clip.clip_id))
         ET.SubElement(clip_el, "adjust-conform", {"type": "fit"})
         ET.SubElement(
             clip_el,
@@ -424,7 +492,21 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
             },
         )
 
+    # The cut sound on lane -2: one short audio clip at every hit (hype_beat build-up cuts).
+    if sfx_rid and sfx_info is not None and sfx_info.has_audio:
+        hit_len = max(SEQ_FRAME, _snap(min(sfx_info.duration or 0.2, 1.0), SEQ_FRAME))
+        for k, t in enumerate(timeline.sfx_timestamps, start=1):
+            at = _snap(t, SEQ_FRAME)
+            if at >= total:
+                continue
+            el, local = anchor_at(at)
+            ET.SubElement(el, "asset-clip", {
+                "ref": sfx_rid, "lane": "-2", "offset": _t(local), "name": f"Cut SFX {k}", "start": "0s",
+                "duration": _t(min(hit_len, total - at)), "srcEnable": "audio", "audioRole": "effects",
+            })
+
     # Titles: hook on lane 1, lyrics on lane 2, AI disclosure on lane 3.
+    lyric_font, lyric_size, lyric_color = _lyric_style(job_path)
     style_idx = 1
     if title_ref and hook:
         start = _snap(hook.start, SEQ_FRAME)
@@ -457,7 +539,9 @@ def export_fcpxml(timeline: Timeline, job_dir: str) -> str:
             name=f"Lyric {idx}",
             text=line.text.strip(),
             style_id=f"ts{style_idx}",
-            font_size=70,
+            font_size=lyric_size,
+            font=lyric_font,
+            color=lyric_color,
         )
         style_idx += 1
 

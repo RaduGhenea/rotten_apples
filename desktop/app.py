@@ -51,6 +51,26 @@ def _start_backend(port: int) -> None:
         raise RuntimeError("Backend did not start")
 
 
+class Api:
+    """Called from the UI (window.pywebview.api): native dialogs."""
+
+    def save_export(self, job_id: str, clip_id: str, fmt: str = "fcpxml") -> str:
+        """Write the clip's FCPXML / JSON and save a copy where the user picks.
+        Returns the saved path, or "" when the dialog was cancelled."""
+        import shutil
+
+        import clips_api
+
+        src = clips_api.export_clip(job_id, clip_id, fmt)
+        window = webview.windows[0]
+        picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=f"{clip_id}.{fmt}")
+        if not picked:
+            return ""
+        dest = Path(picked if isinstance(picked, str) else picked[0])
+        shutil.copyfile(src, dest)  # media is referenced by absolute path: the copy works anywhere here
+        return str(dest)
+
+
 def run() -> None:
     port = _free_port()
     _start_backend(port)
@@ -62,6 +82,7 @@ def run() -> None:
         height=880,
         min_size=(1000, 620),
         background_color="#0b0b0b",
+        js_api=Api(),
     )
     webview.start()
 

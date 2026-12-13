@@ -35,7 +35,10 @@ badge and metadata are enabled by default.
 
 - **MP4:** a vertical clip ready for review or social posting.
 - **FCPXML:** an editable timeline for Final Cut Pro and compatible NLE workflows, including
-  DaVinci Resolve and Premiere Pro.
+  DaVinci Resolve and Premiere Pro. In the desktop app, the FCPXML button under a clip saves it:
+  same cuts, 9:16 crops and punch-ins, the song on its own audio lane, the hype cut sound on a
+  second lane, and the lyrics as titles in the clip's font, size and colour. Media is linked by
+  absolute path, so open it on the computer that made it.
 - **Timeline JSON:** a portable edit recipe for custom tools and future integrations.
 - **Prompt re-editing:** ask for a change such as faster cuts or a different caption; the system
   updates the edit without repeating the video analysis.
@@ -214,6 +217,7 @@ exports. Generated files are local runtime data, not source files to commit.
 | `GET` | `/api/jobs/{job_id}/result` | Get the primary edit, shot analysis, and variants |
 | `POST` | `/api/jobs/{job_id}/reedit` | Re-edit with `{"prompt":"..."}`; optional `variant_id` targets a variant |
 | `GET` | `/api/jobs/{job_id}/export/{mp4\|fcpxml\|json}` | Download an export; optional `variant_id` query parameter |
+| `GET` | `/api/jobs/{job_id}/clips/{clip_id}/export/{fcpxml\|json}` | A desktop clip as FCPXML v1.10 or the JSON bundle |
 | `GET` | `/api/health` | Check backend health and whether a Gemini key is configured |
 
 ### Tests

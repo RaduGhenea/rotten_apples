@@ -350,3 +350,43 @@ def test_restyle_reuses_the_clean_base_and_keeps_the_audio(media, tmp_path, monk
     moved = tl.model_copy(update={"clips": [c.model_copy(update={"crop_x": 0.3}) for c in tl.clips]})
     renderer.restyle_timeline(moved, str(tmp_path))
     assert calls == [1]
+
+
+# --- FCPXML export of desktop clips -----------------------------------------------------------
+
+
+def test_punch_in_zoom_scales_the_nle_transform_too():
+    from services import exporters
+
+    plain, _ = exporters._crop_transform(1920, 1080, 0.5)
+    zoomed, _ = exporters._crop_transform(1920, 1080, 0.5, 1.18)
+    assert zoomed == pytest.approx(plain * 1.18)
+
+
+def test_clip_fcpxml_has_media_sfx_lane_zoom_and_text_style(media, tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    from services import exporters
+
+    d, video, sfx = media
+    monkeypatch.setenv("HYPE_CUT_SFX", str(sfx))
+    job = tmp_path / "job"
+    c_dir = job / "clips" / "hype_beat_01"
+    c_dir.mkdir(parents=True)
+    (job / "source.mp4").write_bytes(video.read_bytes())
+    tl = _timeline("source.mp4", [0.0, 0.2, 0.4, 0.6, 0.8])
+    tl.clips[-1] = tl.clips[-1].model_copy(update={"clip_id": "c_04_punch118"})
+    (c_dir / "text_style.json").write_text(json.dumps({"font_path": "", "size": 104, "color": "#ff0000"}))
+    root = ET.parse(exporters.export_fcpxml(tl, str(c_dir))).getroot()
+    assets = [a for a in root.iter("asset")]
+    srcs = [a.find("media-rep").get("src") for a in assets]
+    assert any(s.endswith("/job/source.mp4") for s in srcs)  # found in the job folder above clips/
+    assert any(s.endswith("cut_sfx.mp3") for s in srcs)  # a real audio extension for the editor
+    hits = [e for e in root.iter("asset-clip") if e.get("lane") == "-2"]
+    assert len(hits) == 5 and all(e.get("srcEnable") == "audio" for e in hits)
+    scales = [float(e.get("scale").split()[0]) for e in root.iter("adjust-transform")]
+    assert scales[-1] == pytest.approx(scales[0] * 1.18, abs=1e-3)
+    lyric = next(t for t in root.iter("title") if t.get("name", "").startswith("Lyric"))
+    style = lyric.find("text-style-def/text-style")
+    assert style.get("fontColor") == "1.000 0.000 0.000 1" and style.get("fontSize") == "70"
+    assert any(t.get("name") == "AI-Assisted Edit" for t in root.iter("title"))
