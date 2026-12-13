@@ -24,15 +24,19 @@ def format_table(segments: list[dict], sort_by: str | None = None, line_chars: i
     that used the segment, first lyric line."""
     if not segments:
         return "(no segments: the song had no run of aligned lyric lines long enough)"
-    strategies = list(segments[0]["scores"])
-    rows = sorted(segments, key=lambda s: s["scores"].get(sort_by, 0), reverse=True) if sort_by else segments
+    strategies = list(dict.fromkeys(st for s in segments for st in s["scores"]))
+    if sort_by:  # only the segments that strategy scores
+        rows = sorted((s for s in segments if sort_by in s["scores"]), key=lambda s: s["scores"][sort_by], reverse=True)
+    else:
+        rows = segments
     head = (f"{'seg':>4} {'time':>15} {'dur':>5}  {'chorus':>6} {'energy':>6} {'conf':>6} {'start':>5}  "
             + "  ".join(f"{st[:14]:>14} {'rank':>4}" for st in strategies) + f"  {'used by':<20} lyrics")
     out = [head, "-" * len(head)]
     for s in rows:
         f = s["features"]
         scores = "  ".join(
-            f"{s['scores'][st]:>14.3f} {('#' + str(s['rank'][st])) if s['rank'].get(st) else '-':>4}" for st in strategies)
+            (f"{s['scores'][st]:>14.3f}" if st in s["scores"] else f"{'':>14}")
+            + f" {('#' + str(s['rank'][st])) if s['rank'].get(st) else '-':>4}" for st in strategies)
         used = ",".join(s.get("used_by", [])) or ""
         first = (s["lines"][0] if s["lines"] else "")[:line_chars]
         more = f" (+{len(s['lines']) - 1})" if len(s["lines"]) > 1 else ""

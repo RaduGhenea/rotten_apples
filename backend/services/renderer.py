@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -121,6 +122,91 @@ def _is_kinetic_template(template: str) -> bool:
     return template in ("kinetic_lyrics", "kinetic_lyric")
 
 
+# Timelines with more cuts than this are rendered in two stages: every cut is first trimmed
+# and normalised on its own (one decoder at a time, lossless intermediate), then the final
+# pass reads those small files. Many simultaneous 4K decoders (e.g. 8+ rapid 0.2 s cuts)
+# would otherwise each hold their own reference-frame buffers and spike RAM past 8 GB.
+MAX_DIRECT_INPUTS = 8
+# Up to 1080p sources the decoders are small and the single pass is faster (measured: 14-cut
+# timeline 10.7 s direct vs 12.8 s two-stage, bit-identical frames), so the limit is higher.
+MAX_DIRECT_INPUTS_HD = 24
+HD_PIXELS = 1920 * 1080
+
+
+def _probe_pixels(media_path: Path) -> int | None:
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+           "-of", "csv=p=0", str(media_path)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        w, h = (int(x) for x in proc.stdout.strip().split(",")[:2])
+        return w * h
+    except (OSError, ValueError):
+        return None
+
+
+def _direct_input_limit(sources: set[Path]) -> int:
+    pixels = [_probe_pixels(p) for p in sources]
+    if pixels and all(px is not None and px <= HD_PIXELS for px in pixels):
+        return MAX_DIRECT_INPUTS_HD
+    return MAX_DIRECT_INPUTS
+
+# Punch-in: a clip whose id ends in "_punch<zoom*100>" (e.g. "c_09_punch118") is scaled up by
+# that factor before the 9:16 crop, centred on its crop_x. Used to turn a three-quarter shot
+# into bust framing when a video has no close-up (Clip has no zoom field; see hype_engine).
+PUNCH_SUFFIX = "_punch"
+
+
+def punch_in_zoom(clip_id: str) -> float:
+    head, sep, tail = clip_id.rpartition(PUNCH_SUFFIX)
+    if sep and tail.isdigit():
+        return max(1.0, min(2.0, int(tail) / 100))
+    return 1.0
+
+
+def _segment_chain(clip: Clip, level: str) -> str:
+    """setpts/fps/scale/crop chain that turns one trimmed input into a 1080x1920 30 fps cut."""
+    zoom = punch_in_zoom(clip.clip_id)
+    w = int(round(TARGET_WIDTH * zoom / 2)) * 2
+    h = int(round(TARGET_HEIGHT * zoom / 2)) * 2
+    if level in ("plain", "video_only"):
+        crop_expr = f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
+    else:
+        crop_x = min(1.0, max(0.0, clip.crop_x))
+        half_w = TARGET_WIDTH // 2
+        crop_expr = (
+            f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:"
+            f"x='max(0,min(iw-{TARGET_WIDTH},iw*{crop_x:.4f}-{half_w}))':"
+            f"y='(ih-{TARGET_HEIGHT})/2'"
+        )
+    # Normalize timestamps, constant 30fps, 1080x1920 fill-scale + crop, and SAR=1 before concat
+    return (
+        f"setpts=PTS-STARTPTS,"
+        f"fps={TARGET_FPS},"
+        f"scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"{crop_expr},"
+        f"setsar=1,"
+        f"format=yuv420p"
+    )
+
+
+def _pretrim_segments(resolved_clips: list[tuple[Clip, Path, float, float]], level: str,
+                      scratch: Path) -> list[Path]:
+    """Stage 1 of a many-cut render: each cut trimmed + normalised alone (lossless x264)."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    out = []
+    for idx, (clip, clip_src, in_sec, duration) in enumerate(resolved_clips):
+        seg = scratch / f"seg_{idx:03d}.mp4"
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
+               "-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src),
+               "-vf", _segment_chain(clip, level), "-an",
+               "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", str(seg)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not seg.is_file():
+            raise RuntimeError(f"segment {idx} trim failed (ffmpeg exit {proc.returncode}): {proc.stderr.strip()}")
+        out.append(seg)
+    return out
+
+
 def _build_render_command(
     timeline: Timeline,
     clips: list[Clip],
@@ -128,6 +214,7 @@ def _build_render_command(
     out_path: Path,
     level: str,
     duration_cache: dict[Path, float | None],
+    scratch: Path | None = None,
 ) -> list[str]:
     """Build the FFmpeg command for one render attempt."""
     def get_duration(p: Path) -> float | None:
@@ -166,35 +253,23 @@ def _build_render_command(
     cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
-    total_video_dur = 0.0
+    total_video_dur = sum(duration for _, _, _, duration in resolved_clips)
 
     # Video inputs ONLY: source clip audio is never mapped or concatenated.
     # `-threads 2` per input prevents 9x16 4K reference-frame buffers from spiking >8 GB RAM on laptops.
+    pretrimmed = None
+    if scratch is not None and len(resolved_clips) > MAX_DIRECT_INPUTS:
+        if len(resolved_clips) > _direct_input_limit({src for _, src, _, _ in resolved_clips}):
+            pretrimmed = _pretrim_segments(resolved_clips, level, scratch)
     for idx, (clip, clip_src, in_sec, duration) in enumerate(resolved_clips):
-        total_video_dur += duration
-        cmd.extend(["-threads", "2", "-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
-
-        if level in ("plain", "video_only"):
-            crop_expr = f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}"
+        if pretrimmed is not None:
+            # already 1080x1920, 30 fps, trimmed: only timestamps / format are re-asserted
+            cmd.extend(["-threads", "2", "-i", str(pretrimmed[idx])])
+            chain = f"setpts=PTS-STARTPTS,fps={TARGET_FPS},setsar=1,format=yuv420p"
         else:
-            crop_x = min(1.0, max(0.0, clip.crop_x))
-            half_w = TARGET_WIDTH // 2
-            crop_expr = (
-                f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:"
-                f"x='max(0,min(iw-{TARGET_WIDTH},iw*{crop_x:.4f}-{half_w}))':"
-                f"y='(ih-{TARGET_HEIGHT})/2'"
-            )
-
-        # Normalize timestamps, constant 30fps, 1080x1920 fill-scale + crop, and SAR=1 before concat
-        filter_parts.append(
-            f"[{idx}:v]"
-            f"setpts=PTS-STARTPTS,"
-            f"fps={TARGET_FPS},"
-            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
-            f"{crop_expr},"
-            f"setsar=1,"
-            f"format=yuv420p[v{idx}]"
-        )
+            cmd.extend(["-threads", "2", "-ss", f"{in_sec:.4f}", "-t", f"{duration:.4f}", "-i", str(clip_src)])
+            chain = _segment_chain(clip, level)
+        filter_parts.append(f"[{idx}:v]{chain}[v{idx}]")
         concat_inputs.append(f"[v{idx}]")
 
     if len(resolved_clips) == 1:
@@ -341,9 +416,11 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
     duration_cache: dict[Path, float | None] = {}
     errors: list[str] = []
     for level in RENDER_LEVELS:
-        tmp_path = job_path / f".output.{uuid.uuid4().hex[:8]}.tmp.mp4"
+        tag = uuid.uuid4().hex[:8]
+        tmp_path = job_path / f".output.{tag}.tmp.mp4"
+        scratch = job_path / f".segments.{tag}"
         try:
-            cmd = _build_render_command(timeline, clips, job_path, tmp_path, level, duration_cache)
+            cmd = _build_render_command(timeline, clips, job_path, tmp_path, level, duration_cache, scratch)
             log.info("Render attempt '%s': %d clips -> %s", level, len(clips), output_path)
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
@@ -359,5 +436,6 @@ def render_timeline(timeline: Timeline, job_dir: str) -> str:
             errors.append(f"[{level}] {exc}")
         finally:
             tmp_path.unlink(missing_ok=True)
+            shutil.rmtree(scratch, ignore_errors=True)
 
     raise RuntimeError("All render attempts failed:\n" + "\n".join(errors))

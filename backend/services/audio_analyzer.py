@@ -340,7 +340,9 @@ def analyze_audio(wav_path: str, extract_lyrics: bool = True, lyrics_text: str |
         warnings.append(msg)
 
     if librosa_mod is not None:
-        audio, sample_rate = librosa_mod.load(str(path), sr=_SAMPLE_RATE, mono=True)
+        from services import audio_io  # decoded once, shared with song_map / av_sync
+
+        audio, sample_rate = audio_io.load(path, sr=_SAMPLE_RATE, mono=True)
         audio = np.asarray(audio, dtype=np.float32)
     else:
         audio, sample_rate = _load_wav_fallback(path, target_sr=_SAMPLE_RATE)

@@ -20,9 +20,9 @@ import json
 import logging
 import platform
 import re
-import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -32,19 +32,23 @@ from pydantic import BaseModel
 
 import config
 from schemas import Shot
+from services import frame_reader
+from services.system_resources import free_memory_gb
 
 log = logging.getLogger("clipper.footage_map")
 
 QWEN_MODEL_ID = "mlx-community/Qwen3-VL-4B-Instruct-4bit"
 FRAME_W, FRAME_H = 352, 198
-MAX_TOKENS = 120
+MAX_TOKENS = 150
 GEMINI_BATCH = 8
+GEMINI_WORKERS = 4  # batches in flight at once
 GEMINI_TIMEOUT_MS = 30_000
 
 QUESTIONS = """{"description": "<max 12 words: who or what is visible and what they are doing>",
  "subject": "<singer | band | crowd | stage | other>",
  "singing_visible": <true if a person is clearly singing into a microphone with their mouth visible, else false>,
- "shot_size": "<close | medium | wide>",
+ "shot_size": "<close (bust / chest-up or tighter) | three_quarter (cowboy: knees, hips or waist up) | wide (full stage or wide view)>",
+ "artist_visible": <true if the performing artist is visible anywhere in the frame, even small and far away on a wide stage shot; false for crowd-only, empty or dark stage, or b-roll without the artist>,
  "mood": "<2-3 words>",
  "lighting": "<2-3 words incl. main colours>",
  "energy": <1-10>}"""
@@ -66,6 +70,13 @@ class ShotInfo:
     lighting: str
     energy: int
     source: str  # "qwen", "gemini" or "tags"
+    # None in caches written before the field existed: inferred from subject / description.
+    artist_visible: bool | None = None
+
+    def __post_init__(self):
+        self.shot_size = normalize_size(self.shot_size)
+        if self.artist_visible is None:
+            self.artist_visible = _infer_artist_visible(self.subject, self.description)
 
     @property
     def lip_sync(self) -> bool:
@@ -73,34 +84,77 @@ class ShotInfo:
         return self.singing_visible and self.shot_size != "wide"
 
 
-def _triptych(cap: cv2.VideoCapture, shot: Shot) -> np.ndarray | None:
-    length = shot.end - shot.start
-    frames = []
-    for frac in (0.15, 0.5, 0.85):
-        cap.set(cv2.CAP_PROP_POS_MSEC, (shot.start + frac * length) * 1000.0)
-        ok, frame = cap.read()
-        if not ok:
-            return None
-        frames.append(cv2.resize(frame, (FRAME_W, FRAME_H), interpolation=cv2.INTER_AREA))
-    return np.hstack(frames)
+SHOT_SIZES = ("close", "three_quarter", "wide")
+_SIZE_WORDS = {
+    "close": ("close", "closeup", "close-up", "close up", "bust", "extreme close", "tight"),
+    "three_quarter": ("three_quarter", "three quarter", "three-quarter", "cowboy", "medium", "mid", "waist",
+                      "american"),
+    "wide": ("wide", "full", "long", "establishing"),
+}
+_ARTIST_WORDS = re.compile(r"\b(singer|singers|vocalist|performer|performers|artist|rapper|band|guitarist|"
+                           r"drummer|musician|musicians|frontman|frontwoman|man|woman|person|he|she)\b")
+
+
+def normalize_size(size: str) -> str:
+    """Shot size as one of SHOT_SIZES. Legacy "medium" (and cowboy / waist-up) is three_quarter."""
+    s = (size or "").strip().lower().replace("_", " ")
+    if s.replace(" ", "_") in SHOT_SIZES:
+        return s.replace(" ", "_")
+    for name in ("close", "three_quarter", "wide"):
+        if any(w.replace("_", " ") in s for w in _SIZE_WORDS[name]):
+            return name
+    return "three_quarter"
+
+
+def _infer_artist_visible(subject: str, description: str) -> bool:
+    if subject in ("singer", "band"):
+        return True
+    if subject == "crowd":
+        return False
+    return bool(_ARTIST_WORDS.search((description or "").lower()))
+
+
+TRIPTYCH_FRACS = (0.15, 0.5, 0.85)
+
+
+def _triptychs(proxy: Path, shots: list[Shot]) -> dict[str, np.ndarray]:
+    """Start / middle / end frames of every shot side by side, read in one forward pass over
+    the proxy (services/frame_reader.py: the same frames as seeking to each time)."""
+    times = [(shot, k, shot.start + frac * (shot.end - shot.start))
+             for shot in shots for k, frac in enumerate(TRIPTYCH_FRACS)]
+    parts: dict[str, list] = {shot.shot_id: [None] * len(TRIPTYCH_FRACS) for shot in shots}
+    failed: set[str] = set()
+    for i, frame in frame_reader.read_frames(str(proxy), [t for _, _, t in times]):
+        shot, k, _ = times[i]
+        if frame is None:
+            failed.add(shot.shot_id)
+        elif shot.shot_id not in failed:
+            parts[shot.shot_id][k] = cv2.resize(frame, (FRAME_W, FRAME_H), interpolation=cv2.INTER_AREA)
+    return {sid: np.hstack(fr) for sid, fr in parts.items() if sid not in failed and all(f is not None for f in fr)}
 
 
 def _from_tags(shot: Shot) -> ShotInfo:
+    """Shot info without a vision model, from Gemini's tags: close = artist_closeup,
+    three_quarter = artist_entry, wide = wide_stage. The artist counts as visible when an
+    artist tag is present or the crowd is not the only thing tagged."""
     tags = set(shot.tags)
     if "artist_closeup" in tags:
         subject, size = "singer", "close"
-    elif "crowd" in tags:
-        subject, size = "crowd", "medium"
+    elif "artist_entry" in tags:
+        subject, size = "singer", "three_quarter"
     elif "wide_stage" in tags:
         subject, size = "stage", "wide"
+    elif "crowd" in tags:
+        subject, size = "crowd", "three_quarter"
     else:
-        subject, size = "other", "medium"
+        subject, size = "other", "three_quarter"
+    artist = bool(tags & {"artist_closeup", "artist_entry"}) or bool(tags - {"crowd", "unusable"})
     return ShotInfo(
         shot_id=shot.shot_id, start=shot.start, end=shot.end,
         description=", ".join(shot.tags) or "live footage", subject=subject,
         # Without a vision model we can't tell; close-ups of the artist are assumed singing.
-        singing_visible=subject == "singer", shot_size=size, mood="", lighting="",
-        energy=int(round(shot.visual_energy)), source="tags",
+        singing_visible="artist_closeup" in tags, shot_size=size, mood="", lighting="",
+        energy=int(round(shot.visual_energy)), source="tags", artist_visible=artist,
     )
 
 
@@ -122,46 +176,23 @@ def _info_from_dict(raw: dict, shot: Shot, source: str) -> ShotInfo:
         energy = int(float(raw.get("energy", 5)))
     except (TypeError, ValueError):
         energy = 5
-    singing = raw.get("singing_visible", False)
-    if isinstance(singing, str):
-        singing = singing.strip().lower() == "true"
+    def flag(key: str):
+        v = raw.get(key)
+        if isinstance(v, str):
+            return v.strip().lower() == "true"
+        return None if v is None else bool(v)
+
+    singing = flag("singing_visible") or False
     return ShotInfo(
         shot_id=shot.shot_id, start=shot.start, end=shot.end,
         description=s("description"), subject=s("subject", "other").lower(),
         singing_visible=bool(singing), shot_size=s("shot_size", "medium").lower(),
         mood=s("mood"), lighting=s("lighting"), energy=max(1, min(10, energy)), source=source,
+        artist_visible=flag("artist_visible"),
     )
 
 
 # --- provider choice ----------------------------------------------------------------
-
-
-def free_memory_gb() -> float | None:
-    """Memory available to a new process, in GB (None if it can't be measured)."""
-    try:
-        if sys.platform == "darwin":
-            out = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
-            page = int(re.search(r"page size of (\d+)", out).group(1))
-            pages = re.findall(r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", out)
-            return sum(int(p) for p in pages) * page / 1e9
-        if sys.platform.startswith("linux"):
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024 / 1e9
-        if sys.platform == "win32":
-            import ctypes
-
-            class _Mem(ctypes.Structure):
-                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
-                    (n, ctypes.c_ulonglong) for n in ("total", "avail", "tp", "ap", "tv", "av", "ae")]
-
-            m = _Mem()
-            m.len = ctypes.sizeof(_Mem)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-            return m.avail / 1e9
-    except Exception:  # noqa: BLE001
-        return None
-    return None
 
 
 def qwen_can_run() -> tuple[bool, str]:
@@ -240,7 +271,7 @@ def tags_for(info: ShotInfo) -> list[str]:
     text = f"{info.description} {info.lighting}".lower()
     if info.subject == "crowd" or "crowd" in text or "audience" in text:
         tags.append("crowd")
-    if info.subject in ("singer", "band") and info.shot_size in ("close", "medium"):
+    if info.subject in ("singer", "band") and info.shot_size in ("close", "three_quarter"):
         tags.append("artist_closeup")
     if info.shot_size == "wide" and info.subject in ("stage", "band", "singer"):
         tags.append("wide_stage")
@@ -271,6 +302,7 @@ class _GeminiShot(BaseModel):
     subject: str
     singing_visible: bool
     shot_size: str
+    artist_visible: bool
     mood: str
     lighting: str
     energy: int
@@ -290,28 +322,40 @@ def _describe_gemini(items: list[tuple[Shot, Path]]) -> dict[str, ShotInfo]:
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=_GeminiBatch,
                                       temperature=0.2, thinking_config=_thinking_off(types))
     by_id = {shot.shot_id: shot for shot, _ in items}
-    out: dict[str, ShotInfo] = {}
-    for i in range(0, len(items), GEMINI_BATCH):
+
+    def one_batch(batch: list[tuple[Shot, Path]]) -> dict[str, ShotInfo]:
         contents: list = [
             "Each image below is 3 frames from ONE shot of a concert video, left to right in time order. "
             "For every shot return its shot_id and:\n" + QUESTIONS
         ]
-        for shot, path in items[i : i + GEMINI_BATCH]:
+        for shot, path in batch:
             contents += [f"shot_id: {shot.shot_id}", types.Part.from_bytes(data=path.read_bytes(), mime_type="image/jpeg")]
         last: Exception | None = None
         for _ in range(2):  # one retry
             try:
                 resp = client.models.generate_content(model=config.GEMINI_MODEL, contents=contents, config=cfg)
-                batch = resp.parsed if isinstance(resp.parsed, _GeminiBatch) else _GeminiBatch.model_validate_json(resp.text or "")
-                for g in batch.shots:
-                    if g.shot_id in by_id:
-                        out[g.shot_id] = _info_from_dict(g.model_dump(), by_id[g.shot_id], "gemini")
-                last = None
-                break
+                parsed = resp.parsed if isinstance(resp.parsed, _GeminiBatch) else _GeminiBatch.model_validate_json(resp.text or "")
+                return {g.shot_id: _info_from_dict(g.model_dump(), by_id[g.shot_id], "gemini")
+                        for g in parsed.shots if g.shot_id in by_id}
             except Exception as exc:  # noqa: BLE001
                 last = exc
-        if last is not None:
-            raise RuntimeError(f"Gemini vision failed: {last}")
+        raise RuntimeError(f"Gemini vision failed: {last}")
+
+    # The batches are independent requests: send GEMINI_WORKERS at a time. A failed batch
+    # leaves its shots undescribed (the next provider / tag fallback covers them).
+    batches = [items[i : i + GEMINI_BATCH] for i in range(0, len(items), GEMINI_BATCH)]
+    out: dict[str, ShotInfo] = {}
+    errors: list[Exception] = []
+    with ThreadPoolExecutor(max_workers=min(GEMINI_WORKERS, max(1, len(batches)))) as pool:
+        for fut in [pool.submit(one_batch, b) for b in batches]:
+            try:
+                out.update(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+    if errors and not out:
+        raise errors[0]
+    if errors:
+        log.warning("%d of %d Gemini vision batches failed: %s", len(errors), len(batches), errors[0])
     return out
 
 
@@ -340,17 +384,14 @@ def build_footage_map(job_dir: str, shots: list[Shot], describe_ids: set[str] | 
     if todo:
         frames_dir = job / "footage_frames"
         frames_dir.mkdir(exist_ok=True)
-        cap = cv2.VideoCapture(str(job / "proxy.mp4"))
+        images = _triptychs(job / "proxy.mp4", todo)
         items: list[tuple[Shot, Path]] = []
-        try:
-            for shot in todo:
-                img = _triptych(cap, shot)
-                if img is not None:
-                    path = frames_dir / f"{shot.shot_id}.jpg"
-                    cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                    items.append((shot, path))
-        finally:
-            cap.release()
+        for shot in todo:
+            img = images.get(shot.shot_id)
+            if img is not None:
+                path = frames_dir / f"{shot.shot_id}.jpg"
+                cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                items.append((shot, path))
         for provider in provider_chain():
             if not items:
                 break

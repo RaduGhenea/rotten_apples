@@ -112,6 +112,16 @@ backend/.venv/bin/python desktop/app.py <job_id>     # reopen a finished job's c
 Each video type has its own tab. The editor under the clips changes the selected clip's text
 font (any font installed on the computer), size and colour, and re-renders that clip.
 
+Video types:
+- **Kinetic Lyrics** (`strategies/kinetic_lyrics.py`): a 7-15 s part of the song, cut on the
+  beat, lyrics appearing word by word; an LLM picks the part and the shots.
+- **Hype Beat** (`strategies/hype_beat.py`, built by `services/hype_engine.py`): ~7-9 s around
+  one chorus hook. 6-8 cuts of 0.2 s alternating wide / three-quarter shots of the artist, then a
+  close-up on the chorus (in sync when the live footage there is a close-up) with the words
+  appearing one by one (`red_impact` or `cyan_pop`), then a 3 s three-quarter hold, all over one
+  continuous slice of the song. Rule-based (no LLM). Choruses come from `[Chorus]`/`[Refren]`
+  headers or, in unlabelled lyrics, from repeated pairs of consecutive lines.
+
 Settings (`.env`): `VISION_PROVIDER=auto|qwen|gemini` picks what describes the shots (`auto`:
 local Qwen3-VL on Apple silicon when at least `QWEN_MIN_FREE_GB` of memory is free, otherwise
 Gemini; Qwen falls back to Gemini, Gemini to the shot tags). `CLIPS_PER_TYPE` sets clips per type.
@@ -119,7 +129,14 @@ Gemini; Qwen falls back to Gemini, Gemini to the shot tags). `CLIPS_PER_TYPE` se
 **Adding a video type:** add a module to `backend/strategies/` defining `STRATEGY`, a subclass
 of `strategies.base.Strategy` with a `score(segment)` and a `recipe` (see `kinetic_lyrics.py`).
 It is found automatically: every song segment gets a score from it in the shared scoring pass
-(`segments.json` in the job folder), and it gets its own clips and tab.
+(`segments.json` in the job folder), and it gets its own clips and tab. `segment_kinds` picks
+which segments it scores (`span`: 7-15 s runs of lines; `anchor`: the 1-2 lines a short edit
+shows), and overriding `plan_clip(**ctx)` builds its own timeline instead of the beat grid.
+
+Speed: every job writes per-stage wall-clock times (`ingest`, `audio`, `vision`, `song_map`,
+`footage_map`, `planner`, `render`) to `timings.json` and the log. MMS and Demucs run on CUDA,
+then Apple MPS, then CPU (falling back to the CPU on GPU errors). Clips render 2 at a time on
+machines with 24 GB+ RAM, 1 at a time otherwise.
 
 Uses the system web engine via pywebview (WebKit on macOS, WebView2 on Windows, GTK/Qt on
 Linux, which needs `pywebview[gtk]` or `pywebview[qt]`). The UI is `desktop/ui/`; the backend

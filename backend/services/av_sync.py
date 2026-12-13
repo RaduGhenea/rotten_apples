@@ -27,7 +27,9 @@ MIN_PEAK_RATIO = 3.0  # correlation peak / median: below this the offset is not 
 def _onsets(path: str):
     import librosa
 
-    y, _ = librosa.load(path, sr=SR, mono=True)
+    from services import audio_io
+
+    y, _ = audio_io.load(path, sr=SR, mono=True)
     env = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP)
     env = env - env.mean()
     return env / (env.std() + 1e-9)

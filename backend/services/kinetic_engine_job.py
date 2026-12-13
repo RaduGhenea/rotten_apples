@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from schemas import AudioAnalysis, ShotsResult, Timeline
-from services import av_sync, engine, footage_map, moment_picker, score_report, song_map
+from services import av_sync, engine, footage_map, moment_picker, score_report, song_map, timing
 from services.director import VariantPlanSpec
 from services.engine import EnginePlan, Span
 from strategies import all_strategies, get as get_strategy
@@ -45,7 +46,9 @@ def _shots_worth_describing(ranked: dict[str, list[Span]], shots: ShotsResult, q
     """Footage under each strategy's best spans (sync slots) + the best clean shots (montage)."""
     ids: set[str] = set()
     for span in (sp for spans in ranked.values() for sp in spans[:n_spans]):
-        v0, v1 = span.start - engine.LEAD + offset, span.end + engine.TAIL + offset
+        # anchors (hype_beat) may hold the footage after the chorus for up to 3 s
+        tail = 3.0 if span.kind == "anchor" else engine.TAIL
+        v0, v1 = span.start - engine.LEAD + offset, span.end + tail + offset
         ids |= {s.shot_id for s in shots.shots if s.end > v0 and s.start < v1}
     clean = [s for s in shots.shots if "unusable" not in s.tags
              and moment_picker.has_clean_window(s, quality.get(s.shot_id, []), engine.MIN_SLOT)]
@@ -98,7 +101,8 @@ def _write_segments(job_dir: Path, segments: list[Span], ranked: dict[str, list[
     that used it. See services/score_report.py / debug_scores.py."""
     ranks = {st: {_key(sp): k + 1 for k, sp in enumerate(spans)} for st, spans in ranked.items()}
     rows = [{
-        "id": i, "start": s.start, "end": s.end, "lines": [ln.text for ln in s.lines], "features": s.features,
+        "id": i, "kind": s.kind, "start": s.start, "end": s.end, "lines": [ln.text for ln in s.lines],
+        "features": s.features,
         "scores": s.scores, "rank": {st: ranks[st].get(_key(s)) for st in ranked},
         "used_by": used_by.get(_key(s), []),
     } for i, s in enumerate(segments)]
@@ -109,7 +113,7 @@ def _write_segments(job_dir: Path, segments: list[Span], ranked: dict[str, list[
 def score_song(song, strategies: tuple[Strategy, ...], job_dir: Path) -> tuple[list[Span], dict[str, list[Span]]]:
     """One scoring pass over the song's segments for every strategy, then each strategy's
     ranking (shortlist offered to its planner)."""
-    segments = engine.candidate_segments(song)
+    segments = engine.all_segments(song)
     engine.score_segments(segments, strategies)
     ranked = {st.id: engine.rank_segments(segments, st.id) for st in strategies}
     _write_segments(job_dir, segments, ranked, {})
@@ -123,24 +127,29 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
     """Up to `count` clips per strategy, each on a different part of the song (fewer if the
     song has fewer usable segments). A strategy's presets alternate unless given."""
     strategies = strategies or all_strategies()
-    song = song_map.build_song_map(str(job_dir / "audio.wav"), lyrics_text, audio.beats, str(job_dir))
+    with timing.stage(job_dir, "song_map"):
+        # The video is sampled for shot quality while the song is aligned (independent work).
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            quality_job = pool.submit(moment_picker.load_or_sample, str(job_dir), list(shots.shots))
+            song = song_map.build_song_map(str(job_dir / "audio.wav"), lyrics_text, audio.beats, str(job_dir))
+            quality = quality_job.result()
     if not song.lines:
         raise ValueError("The lyrics could not be matched to the singing in this video.")
     segments, ranked = score_song(song, strategies, job_dir)
-    quality = moment_picker.load_or_sample(str(job_dir), list(shots.shots))
-    offset = av_sync.song_to_video_offset(str(job_dir), has_master)
-    video_dur = _video_duration(job_dir / "source.mp4")
-    footage = footage_map.build_footage_map(
-        str(job_dir), list(shots.shots),
-        _shots_worth_describing(ranked, shots, quality, offset, max(SPANS_TO_DESCRIBE, count + 1)),
-    )
-    shots = _tags_from_footage(shots, footage, job_dir)
+    with timing.stage(job_dir, "footage_map"):
+        offset = av_sync.song_to_video_offset(str(job_dir), has_master)
+        video_dur = _video_duration(job_dir / "source.mp4")
+        footage = footage_map.build_footage_map(
+            str(job_dir), list(shots.shots),
+            _shots_worth_describing(ranked, shots, quality, offset, max(SPANS_TO_DESCRIBE, count + 1)),
+        )
+        shots = _tags_from_footage(shots, footage, job_dir)
     log.info("Song map: %d aligned lines; footage map: %d shots (%s)", len(song.lines), len(footage),
              ", ".join(f"{src}: {sum(f.source == src for f in footage.values())}" for src in ("qwen", "gemini", "tags")))
 
-    clips: list[EngineClip] = []
-    used_by: dict[tuple[float, float], list[str]] = {}
-    for strategy in strategies:
+    def plan_strategy(strategy: Strategy) -> list[EngineClip]:
+        """A strategy's clips, one after the other (each avoids the song parts already used)."""
+        out: list[EngineClip] = []
         used: list[tuple[float, float]] = []
         for i in range(count):
             clip_id = ids[i] if ids else f"{strategy.id}_{i + 1:02d}"
@@ -153,15 +162,24 @@ def make_clips(*, job_id: str, job_dir: Path, audio: AudioAnalysis, shots: Shots
                     job_dir=str(job_dir), name=clip_id,
                 )
             except ValueError:
-                if i:  # no more distinct segments for this strategy: fewer clips
-                    break
-                log.warning("No usable segment for %s", strategy.id)
-                break
+                if not i:
+                    log.warning("No usable segment for %s", strategy.id)
+                break  # no more distinct segments for this strategy: fewer clips
             used.append((timeline.audio.start, timeline.audio.end))
-            clips.append(EngineClip(clip_id, strategy.id, preset, timeline, plan))
-            chosen = next((sp for sp in ranked[strategy.id] if sp.span_id == plan.span_id), None)
-            if chosen is not None:
-                used_by.setdefault(_key(chosen), []).append(clip_id)
+            out.append(EngineClip(clip_id, strategy.id, preset, timeline, plan))
+        return out
+
+    # Strategies are independent (own ranking, own song parts): planned in parallel. With a
+    # local Qwen planner the model lock serialises the generations themselves.
+    with timing.stage(job_dir, "planner"):
+        with ThreadPoolExecutor(max_workers=max(1, len(strategies))) as pool:
+            per_strategy = list(pool.map(plan_strategy, strategies))
+    clips = [c for group in per_strategy for c in group]
+    used_by: dict[tuple[float, float], list[str]] = {}
+    for c in clips:
+        chosen = next((sp for sp in ranked[c.strategy] if sp.span_id == c.plan.span_id), None)
+        if chosen is not None:
+            used_by.setdefault(_key(chosen), []).append(c.clip_id)
     rows = _write_segments(job_dir, segments, ranked, used_by)
     log.info("Scoring pass (%d segments):\n%s", len(rows), score_report.format_table(rows))
     if not clips:

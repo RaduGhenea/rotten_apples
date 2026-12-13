@@ -12,6 +12,7 @@ import re
 import shutil
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -35,7 +36,8 @@ from schemas import (
     Timeline,
     VariantResult,
 )
-from services import audio_analyzer, director, exporters, gemini_ranker, ingest, renderer, visual_segmenter
+from services import (audio_analyzer, director, exporters, gemini_ranker, ingest, renderer, system_resources, timing,
+                      visual_segmenter)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("clipper")
@@ -227,23 +229,27 @@ def run_pipeline(job_id: str) -> None:
 
         current_stage, current_progress = "ingest", 5
         _set_status(job_id, "ingest", current_progress)
-        ingest.create_proxies(str(d / "source.mp4"), str(d), params.get("audio_path"))
+        timing.reset(d)
+        with timing.stage(d, "ingest"):
+            ingest.create_proxies(str(d / "source.mp4"), str(d), params.get("audio_path"))
 
         current_stage, current_progress = "audio", 20
         _set_status(job_id, "audio", current_progress)
-        audio = audio_analyzer.analyze_audio(
-            str(d / "audio.wav"),
-            extract_lyrics=True,
-            # Optional pasted lyrics: Whisper only times them (see services/lyrics_align.py).
-            lyrics_text=params.get("lyrics") or None,
-        )
+        with timing.stage(d, "audio"):
+            audio = audio_analyzer.analyze_audio(
+                str(d / "audio.wav"),
+                extract_lyrics=True,
+                # Optional pasted lyrics: Whisper only times them (see services/lyrics_align.py).
+                lyrics_text=params.get("lyrics") or None,
+            )
         warnings.extend(audio.warnings)
         _write(d / "audio_analysis.json", audio)
 
         current_stage, current_progress = "vision", 40
         _set_status(job_id, "vision", current_progress, warnings=warnings)
-        raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
-        shots = gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
+        with timing.stage(d, "vision"):
+            raw_shots = visual_segmenter.segment_video(str(d / "proxy.mp4"), str(d))
+            shots = gemini_ranker.rank_shots(raw_shots, str(d), params.get("artist_prompt", ""))
         _write(d / "shots.json", shots)
 
         current_stage, current_progress = "director", 65
@@ -280,12 +286,23 @@ def run_pipeline(job_id: str) -> None:
 
         current_stage, current_progress = "render", 72
         _set_status(job_id, "render", current_progress, warnings=warnings)
-        variants: list[VariantResult] = []
         total_specs = max(1, len(specs))
-        for idx, sp in enumerate(specs, start=1):
-            variants.append(_render_single_variant(job_id, d, sp))
-            current_progress = 72 + round(25 * idx / total_specs)
-            _set_status(job_id, "render", current_progress, warnings=warnings)
+        rendered = 0
+        render_lock = threading.Lock()
+
+        def render_one(sp: director.VariantPlanSpec) -> VariantResult:
+            nonlocal rendered
+            result = _render_single_variant(job_id, d, sp)
+            with render_lock:
+                rendered += 1
+                _set_status(job_id, "render", 72 + round(25 * rendered / total_specs), warnings=warnings)
+            return result
+
+        # 1 render at a time on <=16 GB machines (4K decoders), 2 from 24 GB; order is kept.
+        with timing.stage(d, "render"), ThreadPoolExecutor(max_workers=system_resources.render_workers()) as pool:
+            variants: list[VariantResult] = list(pool.map(render_one, specs))
+        current_progress = 97
+        log.info("Job %s stage timings:\n%s", job_id, timing.format_table(timing.load(d)))
 
         _write_variants(d, variants)
         primary = variants[_primary_index(variants, params.get("template", "pov_concert_cut"))]

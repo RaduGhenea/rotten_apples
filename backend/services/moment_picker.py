@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from schemas import Shot
+from services import frame_reader
 
 log = logging.getLogger("clipper.moment_picker")
 
@@ -52,29 +53,37 @@ def _frame_score(gray: np.ndarray, prev: np.ndarray | None) -> tuple[float, floa
 
 
 def sample_shots(proxy_path: Path, shots: list[Shot]) -> dict[str, list[Sample]]:
+    """Quality samples every 1/SAMPLE_FPS s inside every shot, read in one forward pass over
+    the proxy (services/frame_reader.py: same frames as seeking to each sample)."""
     cap = cv2.VideoCapture(str(proxy_path))
-    if not cap.isOpened():
+    opened = cap.isOpened()
+    cap.release()
+    if not opened:
         log.warning("Cannot open %s; moment picking disabled", proxy_path)
         return {}
-    out: dict[str, list[Sample]] = {}
-    try:
-        for shot in sorted(shots, key=lambda s: s.start):
-            samples: list[Sample] = []
-            prev = None
-            for t in np.arange(shot.start, shot.end, 1.0 / SAMPLE_FPS):
-                cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000.0)
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                h, w = frame.shape[:2]
-                small = cv2.resize(frame, (ANALYSIS_WIDTH, max(1, round(h * ANALYSIS_WIDTH / w))))
-                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                luma, score = _frame_score(gray, prev)
-                samples.append(Sample(round(float(t), 3), round(luma, 1), round(score, 4)))
-                prev = gray
-            out[shot.shot_id] = samples
-    finally:
-        cap.release()
+    ordered = sorted(shots, key=lambda s: s.start)
+    targets: list[tuple[int, float]] = []  # (shot position, sample time)
+    for k, shot in enumerate(ordered):
+        targets += [(k, float(t)) for t in np.arange(shot.start, shot.end, 1.0 / SAMPLE_FPS)]
+    samples: list[list[Sample]] = [[] for _ in ordered]
+    prev: list[np.ndarray | None] = [None] * len(ordered)
+    stopped = [False] * len(ordered)
+    # frames arrive in time order, so every shot sees its samples in order (streamed: the
+    # frames are never all held in memory)
+    for i, frame in frame_reader.read_frames(str(proxy_path), [t for _, t in targets]):
+        k, t = targets[i]
+        if stopped[k]:
+            continue
+        if frame is None:  # end of the video: the shot's samples stop here
+            stopped[k] = True
+            continue
+        h, w = frame.shape[:2]
+        small = cv2.resize(frame, (ANALYSIS_WIDTH, max(1, round(h * ANALYSIS_WIDTH / w))))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        luma, score = _frame_score(gray, prev[k])
+        samples[k].append(Sample(round(t, 3), round(luma, 1), round(score, 4)))
+        prev[k] = gray
+    out = {shot.shot_id: samples[k] for k, shot in enumerate(ordered)}
     return out
 
 
